@@ -111,7 +111,18 @@ export class Picker {
   /** 悬停检测（桌面 pointer lock，节流调用）：准星中心射线。 */
   hover(): string | null {
     if (!this.hoverEnabled) return null
-    const hit = this.cast(0, 0)
+    return this.hoverNdc(0, 0)
+  }
+
+  /** 沙盒非锁定桌面模式下的光标坐标悬停检测（节流调用）。 */
+  hoverAt(clientX: number, clientY: number): string | null {
+    if (!this.hoverEnabled) return null
+    const p = this.toNdc(clientX, clientY)
+    return this.hoverNdc(p.x, p.y)
+  }
+
+  private hoverNdc(nx: number, ny: number): string | null {
+    const hit = this.cast(nx, ny)
     if (!hit) {
       this.clearHover()
       return null

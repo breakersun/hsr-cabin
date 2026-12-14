@@ -1,18 +1,28 @@
 /**
- * 窗外世界（PRD §3.3 实现红线）：贴窗循环滚动物体 + 多层视差，严禁真实大场景。
- * - 近层：路基地带 + 高架桥面挡墙 + 桥墩 + 接触网电杆（节奏闪过，350km/h = 97.2m/s）
- * - 中层：农田色块（层 2）
- * - 远层：远山剪影 + 夜间城镇灯光（层 3）
- * - 周期隧道：60–120s 随机进入，窗外变暗，出隧道恢复
+ * 窗外动态时空与多地貌世界（坚守移动优先红线：贴窗循环滚动 + 预分配对象池，零运行时 GC）：
+ * - 24h 动态大气天空穹顶：随时间流逝实时演化朝霞、晴空云层、金色晚霞与夜晚繁星
+ * - 闭合双线高架断面：邻线无砟轨道板 + 双钢轨 + 箱梁护栏 + 完整接触网腕臂与贯通导线 + 连续大地（彻底消除低头穿帮）
+ * - 5 大中国典型地貌平滑轮换（支持自动巡礼与手动指定）：
+ *   1) 江南水乡（曲线水田/油菜花海/白墙黛瓦村落/垂柳林带）
+ *   2) 跨江特大桥（粼粼波光宽阔江面/大型红白斜拉桥主塔与斜拉索扇面/江轮剪影）
+ *   3) 翠微丘陵与隧道群（立体起伏近山丘陵/密林/实体混凝土隧道洞门与隧道灯带）
+ *   4) 北方麦浪与风电旷野（金黄麦原/叶片实时旋转的白色风力发电机矩阵）
+ *   5) 现代都市与枢纽站台（错落摩天楼天际线/夜景万家灯火/蓝色半透明声屏障）
+ * - 旅程车速循环：350km/h 巡航 → 减速进站 → 停靠现代流线雨棚高铁站台 → 加速出站
+ * - 700km/h 相对速度邻线动车组呼啸会车奇观
  */
 
 import {
   AdditiveBlending,
   BackSide,
   BoxGeometry,
+  BufferAttribute,
+  type BufferGeometry,
   CanvasTexture,
   Color,
+  ConeGeometry,
   CylinderGeometry,
+  DynamicDrawUsage,
   Group,
   InstancedMesh,
   LinearFilter,
@@ -21,30 +31,54 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  PlaneGeometry,
   Quaternion,
   RepeatWrapping,
   SRGBColorSpace,
   Vector3,
 } from 'three'
-import type { DayNightChannels } from '../interaction/dayNight'
-import { mergeBufferGeometries } from './geo'
+import type { DayNightChannels, RgbTuple } from '../interaction/dayNight'
+import { mergeBufferGeometries, roundedBoxGeometry } from './geo'
 
 export type TunnelPhase = 'idle' | 'entering' | 'inside' | 'exiting'
+export type BiomeId = 'waterTown' | 'riverBridge' | 'hillsTunnel' | 'windPlains' | 'metroCity'
+export type JourneyPhase = 'cruising' | 'approaching' | 'stopped' | 'departing'
 
-const SPEED = 97.2 // 350 km/h → m/s
-const POLE_SPACING = 55
-const POLE_PER_SIDE = 9
+export const BIOME_ORDER: readonly BiomeId[] = [
+  'waterTown',
+  'riverBridge',
+  'hillsTunnel',
+  'windPlains',
+  'metroCity',
+]
+
+export const BIOME_LABELS: Record<BiomeId, string> = {
+  waterTown: '江南水乡',
+  riverBridge: '跨江特大桥',
+  hillsTunnel: '翠微丘陵',
+  windPlains: '风电麦原',
+  metroCity: '现代都市',
+}
+
+const STATIONS = ['江南新城', '云梦泽北', '翠微山南', '金穗原西', '星海枢纽']
+
+const CRUISE_KMH = 350
+const KMH_TO_MS = 1 / 3.6
+const POLE_SPACING = 48
+const POLE_PER_SIDE = 10
 const POLE_SPAN = POLE_PER_SIDE * POLE_SPACING
-const PIER_SPACING = 42
-const PIER_PER_SIDE = 9
+const PIER_SPACING = 38
+const PIER_PER_SIDE = 10
 const PIER_SPAN = PIER_PER_SIDE * PIER_SPACING
+const PROP_SPAN = 460
 const AXIS_Y = new Vector3(0, 1, 0)
+const AXIS_Z = new Vector3(0, 0, 1)
 
-function tex(canvas: HTMLCanvasElement, repeatX: number): CanvasTexture {
+function tex(canvas: HTMLCanvasElement, repeatX: number, repeatY = 1): CanvasTexture {
   const t = new CanvasTexture(canvas)
   t.wrapS = RepeatWrapping
   t.wrapT = RepeatWrapping
-  t.repeat.set(repeatX, 1)
+  t.repeat.set(repeatX, repeatY)
   t.colorSpace = SRGBColorSpace
   t.minFilter = LinearMipmapLinearFilter
   t.magFilter = LinearFilter
@@ -54,130 +88,259 @@ function tex(canvas: HTMLCanvasElement, repeatX: number): CanvasTexture {
 
 function canvas2d(w: number, h: number): { c: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
   const c = document.createElement('canvas')
-  c.width = w
-  c.height = h
+  c.width = Math.max(8, w)
+  c.height = Math.max(8, h)
   const ctx = c.getContext('2d')
   if (!ctx) throw new Error('Canvas2D 不可用')
   return { c, ctx }
 }
 
-function skyTexture(): CanvasTexture {
-  const { c, ctx } = canvas2d(8, 256)
-  const g = ctx.createLinearGradient(0, 0, 0, 256)
-  g.addColorStop(0, '#4d86c6')
-  g.addColorStop(0.55, '#a8c6e4')
-  g.addColorStop(1, '#e8eef2')
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, 8, 256)
-  return tex(c, 1)
+function rgbCss(rgb: RgbTuple, alpha = 1): string {
+  const r = Math.round(Math.max(0, Math.min(1, rgb[0])) * 255)
+  const g = Math.round(Math.max(0, Math.min(1, rgb[1])) * 255)
+  const b = Math.round(Math.max(0, Math.min(1, rgb[2])) * 255)
+  return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`
 }
 
-function groundTexture(scale: number): CanvasTexture {
-  const w = Math.round(512 * scale)
-  const h = Math.round(64 * scale)
+/** 有机自然大地纹理（告别马赛克方块：融合蜿蜒河渠、稻田、油菜花带、乡间小路与林地斑块） */
+function richTerrainTexture(scale: number): CanvasTexture {
+  const w = Math.max(256, Math.round(1024 * scale))
+  const h = Math.max(128, Math.round(512 * scale))
   const { c, ctx } = canvas2d(w, h)
-  ctx.fillStyle = '#6f7a52'
+
+  // 自然草甸与农田渐变基底
+  const baseGrad = ctx.createLinearGradient(0, 0, 0, h)
+  baseGrad.addColorStop(0, '#5a7844')
+  baseGrad.addColorStop(0.45, '#729150')
+  baseGrad.addColorStop(1, '#647d54')
+  ctx.fillStyle = baseGrad
   ctx.fillRect(0, 0, w, h)
-  const tones = ['#7d8a5c', '#66714a', '#8d9464', '#5c6844']
-  for (let i = 0; i < w * 1.2; i++) {
-    ctx.fillStyle = tones[i % 4] ?? '#777'
-    ctx.fillRect(Math.random() * w, Math.random() * h, 3 + Math.random() * 6, 2 + Math.random() * 3)
-  }
-  // 路基碎石带
-  ctx.fillStyle = 'rgba(120,118,110,0.8)'
-  ctx.fillRect(0, h * 0.35, w, h * 0.3)
-  return tex(c, 6)
-}
 
-function fieldsTexture(scale: number): CanvasTexture {
-  const w = Math.round(1024 * scale)
-  const h = Math.round(256 * scale)
-  const { c, ctx } = canvas2d(w, h)
-  const palette = ['#7fa055', '#a8b45c', '#c9c06a', '#8fae62', '#b7a35f', '#6e9450', '#d1c075', '#96ae6a']
-  const cols = 14
-  const rows = 6
+  // 有机斜向/不规则农田肌理与金色油菜花/麦田色带
+  const patches = ['#7da053', '#96ad5a', '#cbb958', '#688a48', '#89a358', '#d6c15c', '#597a42', '#9fb068']
+  const cols = 22
+  const rows = 10
   const cw = w / cols
   const ch = h / rows
   for (let i = 0; i < cols; i++) {
     for (let j = 0; j < rows; j++) {
-      ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)] ?? '#7fa055'
-      ctx.fillRect(i * cw + 1, j * ch + 1, cw - 2, ch - 2)
-      ctx.fillStyle = 'rgba(90,80,50,0.25)'
-      ctx.fillRect(i * cw, j * ch, cw, 1.5)
+      const idx = Math.abs((i * 7 + j * 13) % patches.length)
+      ctx.fillStyle = patches[idx] ?? '#7da053'
+      const skew = Math.sin(j * 0.8) * cw * 0.25
+      ctx.beginPath()
+      ctx.moveTo(i * cw + skew, j * ch)
+      ctx.lineTo((i + 1) * cw + skew, j * ch)
+      ctx.lineTo((i + 1) * cw + skew * 0.6, (j + 1) * ch)
+      ctx.lineTo(i * cw + skew * 0.6, (j + 1) * ch)
+      ctx.closePath()
+      ctx.fill()
+      // 柔和深色田埂与灌木边
+      ctx.strokeStyle = 'rgba(58, 68, 40, 0.35)'
+      ctx.lineWidth = Math.max(1, w / 512)
+      ctx.stroke()
     }
   }
-  ctx.fillStyle = '#c8bfae'
-  for (let i = 0; i < 10; i++) {
-    ctx.fillRect(Math.random() * w, Math.random() * h, 4 + Math.random() * 8, 3 + Math.random() * 5)
+
+  // 蜿蜒水渠与乡间浅灰道路（首尾 y 闭合保证 wrapS 无缝循环）
+  ctx.strokeStyle = 'rgba(130, 168, 186, 0.68)'
+  ctx.lineWidth = Math.max(4, h * 0.032)
+  ctx.beginPath()
+  for (let x = 0; x <= w; x += 16) {
+    const t = (x / w) * Math.PI * 2
+    const y = h * (0.46 + Math.sin(t) * 0.12 + Math.sin(t * 2) * 0.04)
+    if (x === 0) ctx.moveTo(x, y)
+    else ctx.lineTo(x, y)
   }
-  return tex(c, 3)
+  ctx.stroke()
+
+  ctx.strokeStyle = 'rgba(196, 190, 176, 0.72)'
+  ctx.lineWidth = Math.max(2.5, h * 0.016)
+  ctx.beginPath()
+  for (let x = 0; x <= w; x += 16) {
+    const t = (x / w) * Math.PI * 2
+    const y = h * (0.72 + Math.cos(t) * 0.08)
+    if (x === 0) ctx.moveTo(x, y)
+    else ctx.lineTo(x, y)
+  }
+  ctx.stroke()
+
+  return tex(c, 3, 2)
 }
 
-function mountainsTexture(scale: number): CanvasTexture {
-  const w = Math.round(1024 * scale)
-  const h = Math.round(256 * scale)
+/** 宽阔江面波光纹理（跨江特大桥与水乡河湖用） */
+function riverWaterTexture(scale: number): CanvasTexture {
+  const w = Math.max(256, Math.round(512 * scale))
+  const h = Math.max(128, Math.round(256 * scale))
   const { c, ctx } = canvas2d(w, h)
+  const g = ctx.createLinearGradient(0, 0, 0, h)
+  g.addColorStop(0, '#2b5d75')
+  g.addColorStop(0.5, '#3b758c')
+  g.addColorStop(1, '#5894a8')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, w, h)
+
+  // 细密水波与阳光粼粼波纹条
+  for (let i = 0; i < 420; i++) {
+    const x = (i * 67.3) % w
+    const y = (i * 31.7) % h
+    const len = 8 + (i % 22)
+    ctx.fillStyle = i % 4 === 0 ? 'rgba(235, 248, 255, 0.28)' : 'rgba(25, 58, 76, 0.22)'
+    ctx.fillRect(x, y, len, 1.8)
+  }
+  return tex(c, 5, 3)
+}
+
+/** 四层大气透视远山与喀斯特/江南层峦剪影（首尾高度严格闭合，彻底消除接缝跳变！） */
+function mountainsTexture(scale: number): CanvasTexture {
+  const w = Math.max(512, Math.round(1024 * scale))
+  const h = Math.max(128, Math.round(256 * scale))
+  const { c, ctx } = canvas2d(w, h)
+  ctx.clearRect(0, 0, w, h)
+
   const layers = [
-    { color: '#8aa3b8', base: 0.72, amp: 0.3 },
-    { color: '#7590a8', base: 0.82, amp: 0.24 },
-    { color: '#5f7d99', base: 0.92, amp: 0.2 },
+    { color: 'rgba(154, 178, 202, 0.62)', base: 0.56, a1: 0.14, a2: 0.08, a3: 0.04, phase: 0.3 },
+    { color: 'rgba(122, 150, 178, 0.78)', base: 0.68, a1: 0.13, a2: 0.07, a3: 0.05, phase: 1.7 },
+    { color: 'rgba(92, 122, 148, 0.9)', base: 0.79, a1: 0.11, a2: 0.06, a3: 0.035, phase: 3.1 },
+    { color: 'rgba(66, 94, 112, 0.98)', base: 0.88, a1: 0.08, a2: 0.05, a3: 0.025, phase: 4.6 },
   ]
   for (const L of layers) {
     ctx.fillStyle = L.color
     ctx.beginPath()
     ctx.moveTo(0, h)
-    ctx.lineTo(0, h * L.base)
-    let x = 0
-    while (x < w) {
-      const step = w / (6 + Math.random() * 8)
-      const midY = h * (L.base - L.amp * Math.random() * 1.2)
-      const nY = h * (L.base - L.amp * Math.random())
-      ctx.quadraticCurveTo(x + step / 2, midY, x + step, nY)
-      x += step
+    const steps = 96
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps
+      const ang = u * Math.PI * 2
+      // 周期谐波叠加：u=0 与 u=1 精确相等，保证无限循环无硬切口
+      const dh =
+        Math.sin(ang * 2 + L.phase) * L.a1 +
+        Math.sin(ang * 5 - L.phase * 1.3) * L.a2 +
+        Math.cos(ang * 11 + L.phase * 0.7) * L.a3
+      ctx.lineTo(u * w, h * (L.base - Math.abs(dh)))
     }
     ctx.lineTo(w, h)
     ctx.closePath()
     ctx.fill()
   }
-  return tex(c, 2)
+  return tex(c, 2, 1)
 }
 
+/** 夜间远中景万家灯火、高架车流灯带与城市霓虹窗格 */
 function townLightsTexture(scale: number): CanvasTexture {
-  const w = Math.round(1024 * scale)
-  const h = Math.round(128 * scale)
+  const w = Math.max(512, Math.round(1024 * scale))
+  const h = Math.max(96, Math.round(160 * scale))
   const { c, ctx } = canvas2d(w, h)
   ctx.fillStyle = '#000000'
   ctx.fillRect(0, 0, w, h)
-  const colors = ['#ffd9a0', '#ffe9c8', '#cfe0ff', '#ffc37a']
-  for (let i = 0; i < w / 4; i++) {
-    const cx = Math.random() * w
-    const cy = h * 0.55 + Math.random() * h * 0.4
-    const n = 3 + Math.random() * 10
-    for (let j = 0; j < n; j++) {
-      ctx.fillStyle = colors[Math.floor(Math.random() * colors.length)] ?? '#ffd9a0'
-      ctx.fillRect(cx + (Math.random() - 0.5) * 30, cy + (Math.random() - 0.5) * 16, 1.5, 1.5)
+
+  // 远处高速公路金色路灯链
+  ctx.fillStyle = 'rgba(255, 190, 95, 0.75)'
+  for (let x = 0; x < w; x += 8) {
+    const y = h * (0.84 + Math.sin((x / w) * Math.PI * 4) * 0.04)
+    ctx.fillRect(x, y, 3, 2)
+  }
+
+  // 城市高楼发光窗阵与村镇暖黄灯火簇
+  const colors = ['#ffd89b', '#fff0d4', '#a8d0ff', '#ffb36b', '#7ce0ff']
+  for (let i = 0; i < 160; i++) {
+    const cx = ((i * 59.3) % (w - 36)) + 18
+    const bh = 14 + (i % 7) * 9
+    const bw = 6 + (i % 4) * 4
+    const by = h * 0.88 - bh
+    for (let wy = by; wy < h * 0.88; wy += 4) {
+      for (let wx = cx; wx < cx + bw; wx += 3) {
+        if ((wx + wy + i) % 3 === 0) continue
+        ctx.fillStyle = colors[(i + wx) % colors.length] ?? '#ffd89b'
+        ctx.fillRect(wx, wy, 1.8, 2.2)
+      }
     }
   }
-  return tex(c, 2)
+  return tex(c, 2, 1)
 }
 
-function tunnelTexture(scale: number): CanvasTexture {
-  const w = Math.round(512 * scale)
-  const h = Math.round(256 * scale)
+/** 现代高铁箱梁无砟轨道底座纹理（水泥板分缝 + 枕木块 + 碎石边带） */
+function trackbedTexture(scale: number): CanvasTexture {
+  const w = Math.max(128, Math.round(256 * scale))
+  const h = Math.max(64, Math.round(128 * scale))
   const { c, ctx } = canvas2d(w, h)
-  ctx.fillStyle = '#3a3c40'
+  ctx.fillStyle = '#8b8d90'
   ctx.fillRect(0, 0, w, h)
-  for (let i = 0; i < w; i += 3) {
-    const v = 20 + Math.random() * 30
-    ctx.fillStyle = `rgba(${v},${v},${v + 4},0.35)`
+  // CRTS-III 无砟轨道混凝土底座板与轨枕双块
+  ctx.fillStyle = '#9fa2a6'
+  ctx.fillRect(0, h * 0.16, w, h * 0.68)
+  ctx.fillStyle = '#686b70'
+  const sleepers = 16
+  const sw = w / sleepers
+  for (let i = 0; i < sleepers; i++) {
+    ctx.fillRect(i * sw + sw * 0.25, h * 0.22, sw * 0.45, h * 0.18)
+    ctx.fillRect(i * sw + sw * 0.25, h * 0.6, sw * 0.45, h * 0.18)
+  }
+  return tex(c, 18, 1)
+}
+
+/** 隧道混凝土管片衬砌 + 应急照明连续灯带 */
+function tunnelTexture(scale: number): CanvasTexture {
+  const w = Math.max(256, Math.round(512 * scale))
+  const h = Math.max(128, Math.round(256 * scale))
+  const { c, ctx } = canvas2d(w, h)
+  ctx.fillStyle = '#2b2e34'
+  ctx.fillRect(0, 0, w, h)
+  for (let i = 0; i < w; i += 16) {
+    ctx.fillStyle = 'rgba(14,16,20,0.55)'
     ctx.fillRect(i, 0, 2, h)
+    ctx.fillStyle = 'rgba(72,76,84,0.25)'
+    ctx.fillRect(i + 2, 0, 6, h)
   }
-  ctx.fillStyle = '#ffe2b0'
+  // 隧道侧壁暖白与蓝色里程指示灯块
   for (let i = 0; i < 8; i++) {
-    ctx.fillRect((i * w) / 8 + 12, h * 0.18, 14, 4)
-    ctx.fillRect((i * w) / 8 + 12, h * 0.78, 14, 4)
+    const x = (i * w) / 8 + 10
+    ctx.fillStyle = '#ffe5b4'
+    ctx.fillRect(x, h * 0.19, 18, 4)
+    ctx.fillRect(x, h * 0.8, 18, 4)
+    if (i % 4 === 0) {
+      ctx.fillStyle = '#4da6ff'
+      ctx.fillRect(x + 24, h * 0.22, 8, 5)
+      ctx.fillRect(x + 24, h * 0.77, 8, 5)
+    }
   }
-  return tex(c, 8)
+  return tex(c, 9, 1)
+}
+
+/** 高铁站台花岗岩地砖 + 明黄安全盲道警示线 */
+function platformDeckTexture(): CanvasTexture {
+  const { c, ctx } = canvas2d(256, 128)
+  ctx.fillStyle = '#9aa0a8'
+  ctx.fillRect(0, 0, 256, 128)
+  ctx.strokeStyle = 'rgba(65,70,78,0.4)'
+  ctx.lineWidth = 2
+  for (let x = 0; x < 256; x += 32) {
+    ctx.beginPath()
+    ctx.moveTo(x, 0)
+    ctx.lineTo(x, 128)
+    ctx.stroke()
+  }
+  // 双侧靠轨边缘明黄色盲道警示带
+  ctx.fillStyle = '#eab308'
+  ctx.fillRect(0, 8, 256, 10)
+  ctx.fillRect(0, 110, 256, 10)
+  return tex(c, 16, 1)
+}
+
+/** 站台深蓝站名牌贴图 */
+function stationSignTexture(name: string): CanvasTexture {
+  const { c, ctx } = canvas2d(256, 64)
+  ctx.fillStyle = '#14366e'
+  ctx.fillRect(0, 0, 256, 64)
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 54, 256, 10)
+  ctx.fillStyle = '#f8fafc'
+  ctx.font = 'bold 26px system-ui, "PingFang SC", sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(`${name}站`, 128, 28)
+  const t = new CanvasTexture(c)
+  t.colorSpace = SRGBColorSpace
+  return t
 }
 
 export interface TunnelInfo {
@@ -190,81 +353,209 @@ function wrap(v: number, span: number): number {
   return ((v % span) + span) % span
 }
 
+function approach(cur: number, target: number, rate: number, dt: number): number {
+  const step = rate * dt
+  if (Math.abs(target - cur) <= step) return target
+  return cur + Math.sign(target - cur) * step
+}
+
+interface PropSlot {
+  side: -1 | 1
+  distX: number
+  zBase: number
+  seed: number
+}
+
 export class WindowWorld {
   group = new Group()
-  tunnel: TunnelInfo = { phase: 'idle', amount: 0, timer: 30 + Math.random() * 30 } // 首次进入隧道前的等待
+  tunnel: TunnelInfo = { phase: 'idle', amount: 0, timer: 42 }
+
+  /** 实时列车速度（km/h）：出站 0→350，巡航 350，进站 350→0 */
+  speedKmh = CRUISE_KMH
+  journeyPhase: JourneyPhase = 'cruising'
+  currentBiome: BiomeId = 'waterTown'
+  biomeMode: BiomeId | 'auto' = 'auto'
+  /** 对向高铁会车瞬态脉冲 0..1（驱动车体微震与呼啸音效） */
+  passingTrainPulse = 0
+  /** 到站提示单帧脉冲（供音效合成“叮咚”报站音） */
+  stationChimePulse = false
+
+  private stationIdx = 0
+  private journeyTimer = 78 // 巡航约 78s 后首次进站体验，之后每 95s 一站
+  private biomeTimer = 34 // 每 ~34s 平滑轮换一种中国地形地貌
+  private meetTimer = 26 // 首次对向会车倒计时
+  private meetZ = -999
+  private meetActive = false
+  private stationZ = -999
+
   private scroll = 0
-  private poleMesh: InstancedMesh
-  private pierMesh: InstancedMesh
-  private tubeMesh: Mesh
+  private rotorAngle = 0
+  private portalZ = 220
+
+  // 动态地貌混合权重 0..1
+  private wWater = 0.25
+  private wBridge = 0
+  private wHills = 0.15
+  private wWind = 0
+  private wCity = 0
+
+  // 动态天空画布
+  private skyCanvas: HTMLCanvasElement
+  private skyCtx: CanvasRenderingContext2D
+  private skyTex: CanvasTexture
+  private lastSkyKey = ''
+
+  // 场景网格引用
   private skyMat: MeshBasicMaterial
-  private groundMat: MeshBasicMaterial
-  private deckMat: MeshBasicMaterial
-  private fieldMat: MeshBasicMaterial
-  private fieldMesh: Mesh
+  private terrainMat: MeshBasicMaterial
+  private waterMat: MeshBasicMaterial
+  private waterMesh: Mesh
+  private trackMat: MeshBasicMaterial
+  private viaductMat: MeshStandardMaterial
   private mountainMat: MeshBasicMaterial
   private mountainMesh: Mesh
+  private hillsMat: MeshStandardMaterial
+  private hillsMesh: Mesh
   private townMat: MeshBasicMaterial
   private townMesh: Mesh
+
+  private poleMesh: InstancedMesh
+  private wireMesh: Mesh
+  private pierMesh: InstancedMesh
+  private bridgeMesh: InstancedMesh
+  private barrierMesh: InstancedMesh
+  private buildingMesh: InstancedMesh
+  private treeMesh: InstancedMesh
+  private windTowerMesh: InstancedMesh
+  private windRotorMesh: InstancedMesh
+
+  private tubeMesh: Mesh
+  private portalMesh: Mesh
   private tunnelMat: MeshStandardMaterial
+
+  private stationGroup = new Group()
+  private stationSignMat: MeshBasicMaterial
+  private stationSignTex: CanvasTexture
+
+  private passingTrainGroup = new Group()
+  private passingWinMat: MeshBasicMaterial
+
+  private propSlots: PropSlot[] = []
+  private treeSlots: PropSlot[] = []
+  private windSlots: PropSlot[] = []
+
   private mTmp = new Matrix4()
+  private mRotor = new Matrix4()
   private posTmp = new Vector3()
   private quatTmp = new Quaternion()
+  private quatRotor = new Quaternion()
   private scaleOne = new Vector3(1, 1, 1)
-  private disposables: CanvasTexture[] = []
+  private scaleTmp = new Vector3(1, 1, 1)
   private tmpColor = new Color()
+  private disposables: { dispose(): void }[] = []
 
   constructor(textureScale: number, public layers: 1 | 2 | 3) {
-    // ---- 天空穹顶 ----
-    const skyTex = skyTexture()
-    this.disposables.push(skyTex)
-    this.skyMat = new MeshBasicMaterial({ map: skyTex, side: BackSide, fog: false })
-    const dome = new Mesh(new CylinderGeometry(95, 95, 60, 24, 1, true), this.skyMat)
-    dome.position.y = 16
+    // ---- 1. 24h 动态大气天空穹顶 ----
+    const { c: sc, ctx: sctx } = canvas2d(64, 128)
+    this.skyCanvas = sc
+    this.skyCtx = sctx
+    this.skyTex = new CanvasTexture(sc)
+    this.skyTex.wrapS = RepeatWrapping
+    this.skyTex.colorSpace = SRGBColorSpace
+    this.skyTex.minFilter = LinearFilter
+    this.skyTex.magFilter = LinearFilter
+    this.disposables.push(this.skyTex)
+    this.skyMat = new MeshBasicMaterial({ map: this.skyTex, side: BackSide, fog: false })
+    this.disposables.push(this.skyMat)
+    const dome = new Mesh(new CylinderGeometry(185, 185, 130, 28, 1, true), this.skyMat)
+    dome.position.y = 32
     this.group.add(dome)
 
-    // ---- 近层：路基地带 + 高架桥面挡墙（双侧合并为单 mesh）----
-    const groundTex = groundTexture(textureScale)
-    groundTex.repeat.set(3, 1)
-    this.disposables.push(groundTex)
-    this.groundMat = new MeshBasicMaterial({ map: groundTex, fog: false })
-    const stripGeo = mergeBufferGeometries([
-      new BoxGeometry(0.2, 4.5, 400).translate(-8.2, 0.4, 0),
-      new BoxGeometry(0.2, 4.5, 400).translate(8.2, 0.4, 0),
+    // ---- 2. 双线高架箱梁护栏 + 邻线无砟轨道板 + 连续钢轨（闭合近景视角）----
+    const trackTex = trackbedTexture(textureScale)
+    this.disposables.push(trackTex)
+    this.trackMat = new MeshBasicMaterial({ map: trackTex })
+    this.disposables.push(this.trackMat)
+    // 左侧并行二线高铁无砟轨道面（x = -4.15）与本线外沿路肩
+    const trackSlabGeo = mergeBufferGeometries([
+      new PlaneGeometry(3.6, 460).rotateX(-Math.PI / 2).translate(-4.15, -0.88, 0),
+      new PlaneGeometry(1.1, 460).rotateX(-Math.PI / 2).translate(2.05, -0.88, 0),
     ])
-    this.group.add(new Mesh(stripGeo, this.groundMat))
-    this.deckMat = new MeshBasicMaterial({ color: 0x9d9a92, fog: false })
-    const deckGeo = mergeBufferGeometries([
-      new BoxGeometry(0.25, 0.8, 400).translate(-4.3, -1.1, 0),
-      new BoxGeometry(0.25, 0.8, 400).translate(4.3, -1.1, 0),
-    ])
-    this.group.add(new Mesh(deckGeo, this.deckMat))
+    this.group.add(new Mesh(trackSlabGeo, this.trackMat))
 
-    // ---- 中层：农田色块（层 2+）----
-    const fieldsTex = fieldsTexture(textureScale)
-    fieldsTex.repeat.set(3, 1)
-    this.disposables.push(fieldsTex)
-    this.fieldMat = new MeshBasicMaterial({ map: fieldsTex, fog: false })
-    const fieldGeo = mergeBufferGeometries([
-      new BoxGeometry(0.4, 26, 520).translate(-52, 6, 0),
-      new BoxGeometry(0.4, 26, 520).translate(52, 6, 0),
+    this.viaductMat = new MeshStandardMaterial({ color: 0x97999c, roughness: 0.78, metalness: 0.12 })
+    this.disposables.push(this.viaductMat)
+    const viaductGeo = mergeBufferGeometries([
+      // 右侧低矮桥面侧缘挡坎（顶高 y = -0.52，远低于窗台 0.78，绝不挡景，仅贴窗极低头可见桥面边缘）
+      new BoxGeometry(0.22, 0.42, 460).translate(2.75, -0.73, 0),
+      // 左侧双线外缘低矮挡坎（x = -6.35，顶高 y = -0.52）
+      new BoxGeometry(0.24, 0.42, 460).translate(-6.35, -0.73, 0),
+      // 箱梁腹板下沿
+      new BoxGeometry(9.3, 1.35, 460).translate(-1.8, -1.62, 0),
     ])
-    this.fieldMesh = new Mesh(fieldGeo, this.fieldMat)
-    this.fieldMesh.visible = this.layers >= 2
-    this.group.add(this.fieldMesh)
+    this.group.add(new Mesh(viaductGeo, this.viaductMat))
 
-    // ---- 远层：远山 + 夜间城镇灯光（层 3）----
+    // 邻线双根亮银无缝长钢轨（x = -3.43 与 -4.87）
+    const railMat = new MeshStandardMaterial({ color: 0xc8d0d8, roughness: 0.25, metalness: 0.9 })
+    this.disposables.push(railMat)
+    const railGeo = mergeBufferGeometries([
+      new BoxGeometry(0.08, 0.12, 460).translate(-3.43, -0.81, 0),
+      new BoxGeometry(0.08, 0.12, 460).translate(-4.87, -0.81, 0),
+    ])
+    this.group.add(new Mesh(railGeo, railMat))
+
+    // ---- 3. 连续闭合大地平面 + 宽阔江河水面（彻底杜绝车窗低头看穿虚空！）----
+    const terrTex = richTerrainTexture(textureScale)
+    this.disposables.push(terrTex)
+    this.terrainMat = new MeshBasicMaterial({ map: terrTex })
+    this.disposables.push(this.terrainMat)
+    const leftGround = new PlaneGeometry(168, 560)
+      .rotateX(-Math.PI / 2)
+      .rotateZ(-0.024)
+      .translate(-90, -5.8, 0)
+    const rightGround = new PlaneGeometry(172, 560)
+      .rotateX(-Math.PI / 2)
+      .rotateZ(0.024)
+      .translate(88, -5.8, 0)
+    const underBridgeGround = new PlaneGeometry(14, 560).rotateX(-Math.PI / 2).translate(-2, -7.8, 0)
+    this.group.add(new Mesh(mergeBufferGeometries([leftGround, rightGround, underBridgeGround]), this.terrainMat))
+
+    const waterTex = riverWaterTexture(textureScale)
+    this.disposables.push(waterTex)
+    this.waterMat = new MeshBasicMaterial({
+      map: waterTex,
+      transparent: true,
+      opacity: 0.25,
+    })
+    this.disposables.push(this.waterMat)
+    const waterGeo = new PlaneGeometry(355, 560).rotateX(-Math.PI / 2).translate(0, -5.2, 0)
+    this.waterMesh = new Mesh(waterGeo, this.waterMat)
+    this.group.add(this.waterMesh)
+
+    // ---- 4. 远景多层大气山脉 + 中近景 3D 立体起伏翠微丘陵 ----
     const mtnTex = mountainsTexture(textureScale)
-    mtnTex.repeat.set(2, 1)
     this.disposables.push(mtnTex)
-    this.mountainMat = new MeshBasicMaterial({ map: mtnTex, transparent: true, fog: false })
+    this.mountainMat = new MeshBasicMaterial({ map: mtnTex, transparent: true, depthWrite: false })
+    this.disposables.push(this.mountainMat)
     const mtnGeo = mergeBufferGeometries([
-      new BoxGeometry(0.6, 46, 900).translate(-150, 12, 0),
-      new BoxGeometry(0.6, 46, 900).translate(150, 12, 0),
+      new PlaneGeometry(920, 54).rotateY(Math.PI / 2).translate(-168, 19, 0),
+      new PlaneGeometry(920, 54).rotateY(-Math.PI / 2).translate(168, 19, 0),
     ])
     this.mountainMesh = new Mesh(mtnGeo, this.mountainMat)
-    this.mountainMesh.visible = this.layers >= 3
     this.group.add(this.mountainMesh)
+
+    // 3D 立体波浪起伏近山丘陵网格（顶点高度按双频谐波隆起，丘陵/水乡地貌平滑升降）
+    this.hillsMat = new MeshStandardMaterial({
+      color: 0x4d7347,
+      roughness: 0.92,
+      metalness: 0,
+      vertexColors: true,
+    })
+    this.disposables.push(this.hillsMat)
+    this.hillsMesh = new Mesh(this.buildRollingHillsGeometry(), this.hillsMat)
+    this.group.add(this.hillsMesh)
+
+    // 夜间远中景万家灯火层（中低高档均可享受夜景城市光芒）
     const townTex = townLightsTexture(textureScale)
     this.disposables.push(townTex)
     this.townMat = new MeshBasicMaterial({
@@ -273,39 +564,191 @@ export class WindowWorld {
       opacity: 0,
       blending: AdditiveBlending,
       depthWrite: false,
-      fog: false,
     })
+    this.disposables.push(this.townMat)
     const townGeo = mergeBufferGeometries([
-      new BoxGeometry(0.5, 18, 700).translate(-95, 7, 0),
-      new BoxGeometry(0.5, 18, 700).translate(95, 7, 0),
+      new PlaneGeometry(740, 24).rotateY(Math.PI / 2).translate(-108, 6.5, 0),
+      new PlaneGeometry(740, 24).rotateY(-Math.PI / 2).translate(108, 6.5, 0),
     ])
     this.townMesh = new Mesh(townGeo, this.townMat)
-    this.townMesh.visible = this.layers >= 3
     this.group.add(this.townMesh)
 
-    // ---- 接触网电杆 + 悬臂（速度感核心视觉）----
-    const mastGeo = new BoxGeometry(0.14, 8.5, 0.14)
-    mastGeo.translate(0, 3.25, 0)
-    const armGeo = new BoxGeometry(1.9, 0.09, 0.09)
-    armGeo.translate(-0.95, 5.1, 0) // 悬臂与杆合并为单 InstancedMesh（同材质）
-    this.poleMesh = new InstancedMesh(
-      mergeBufferGeometries([mastGeo, armGeo]),
-      new MeshStandardMaterial({ color: 0x5a5f66, roughness: 0.7, metalness: 0.3 }),
-      POLE_PER_SIDE * 2,
-    )
+    // ---- 5. 完整接触网 H 型钢柱 + 三角斜撑腕臂 + 绝缘子 + 贯通承力索/接触线 ----
+    const mastGeo = mergeBufferGeometries([
+      new BoxGeometry(0.18, 7.6, 0.22).translate(0, 3.0, 0), // H 型主立柱
+      new BoxGeometry(2.85, 0.08, 0.08).translate(-1.42, 5.15, 0), // 平腕臂
+      new BoxGeometry(2.95, 0.065, 0.065).rotateZ(-0.34).translate(-1.38, 5.65, 0), // 斜拉定位臂
+      new CylinderGeometry(0.08, 0.08, 0.36, 8).rotateZ(Math.PI / 2).translate(-0.32, 5.15, 0), // 棒式绝缘子
+      new CylinderGeometry(0.08, 0.08, 0.36, 8).rotateZ(Math.PI / 2).translate(-0.32, 6.02, 0),
+      new BoxGeometry(0.05, 0.72, 0.05).translate(-2.45, 4.78, 0), // 定位吊弦杆
+    ])
+    const poleMat = new MeshStandardMaterial({ color: 0x626870, roughness: 0.55, metalness: 0.45 })
+    this.disposables.push(poleMat)
+    this.poleMesh = new InstancedMesh(mastGeo, poleMat, POLE_PER_SIDE * 2)
     this.poleMesh.frustumCulled = false
     this.group.add(this.poleMesh)
 
-    // ---- 高架桥墩 ----
-    this.pierMesh = new InstancedMesh(
-      new BoxGeometry(1.1, 16, 1.1),
-      new MeshStandardMaterial({ color: 0x8d8a80, roughness: 0.85 }),
-      PIER_PER_SIDE * 2,
-    )
+    // 车窗斜上方贯通接触网承力索与接触线（双线共 4 根细导线）
+    const wireMat = new MeshBasicMaterial({ color: 0x3b4048 })
+    this.disposables.push(wireMat)
+    const wireGeo = mergeBufferGeometries([
+      new BoxGeometry(0.018, 0.018, 460).translate(0.1, 4.42, 0),
+      new BoxGeometry(0.016, 0.016, 460).translate(0.1, 5.12, 0),
+      new BoxGeometry(0.018, 0.018, 460).translate(-4.15, 4.42, 0),
+      new BoxGeometry(0.016, 0.016, 460).translate(-4.15, 5.12, 0),
+    ])
+    this.wireMesh = new Mesh(wireGeo, wireMat)
+    this.group.add(this.wireMesh)
+
+    // ---- 6. 高架双柱 T 型混凝土桥墩 ----
+    const pierGeo = mergeBufferGeometries([
+      roundedBoxGeometry(1.5, 13, 1.3, 0.18, 1).translate(0, -8.8, 0),
+      new BoxGeometry(2.6, 1.1, 1.6).translate(0, -2.5, 0), // 墩帽盖梁
+    ])
+    const pierMat = new MeshStandardMaterial({ color: 0x8a8c8e, roughness: 0.85 })
+    this.disposables.push(pierMat)
+    this.pierMesh = new InstancedMesh(pierGeo, pierMat, PIER_PER_SIDE * 2)
     this.pierMesh.frustumCulled = false
     this.group.add(this.pierMesh)
 
-    // ---- 隧道管 ----
+    // ---- 7. 跨江特大桥：大型斜拉桥索塔与扇形斜拉钢索束（riverBridge 地貌专属）----
+    const pylonParts = [
+      new BoxGeometry(1.5, 42, 1.8).translate(0, 14, 0), // 宏伟主索塔立柱
+      new BoxGeometry(1.8, 1.6, 2.2).translate(0, 27, 0), // 塔冠装饰横箍
+    ]
+    // 左右两侧扇形辐射斜拉钢索 × 8 根
+    for (const dir of [-1, 1]) {
+      for (let c = 1; c <= 4; c++) {
+        const spanZ = c * 14
+        const topY = 22 + c * 2.8
+        const len = Math.hypot(spanZ, topY + 0.5)
+        const ang = Math.atan2(spanZ, topY + 0.5) * dir
+        pylonParts.push(
+          new BoxGeometry(0.07, len, 0.07)
+            .rotateX(ang)
+            .translate(0, (topY - 0.5) / 2, (dir * spanZ) / 2),
+        )
+      }
+    }
+    const bridgeMat = new MeshStandardMaterial({ color: 0xd9483b, roughness: 0.48, metalness: 0.25 })
+    this.disposables.push(bridgeMat)
+    this.bridgeMesh = new InstancedMesh(mergeBufferGeometries(pylonParts), bridgeMat, 6)
+    this.bridgeMesh.frustumCulled = false
+    this.bridgeMesh.visible = false
+    this.group.add(this.bridgeMesh)
+
+    // ---- 8. 城市段现代通透低矮桥面护栏（顶高 y ≈ -0.18，低于窗台绝不遮挡都市天际线与风景）----
+    const barrierGeo = mergeBufferGeometries([
+      new BoxGeometry(0.08, 0.48, 0.1).translate(0, 0.18, -1.9), // 矮立柱
+      new BoxGeometry(0.04, 0.22, 3.8).translate(0, 0.16, 0), // 宝蓝低矮装饰护板
+      new BoxGeometry(0.07, 0.05, 3.92).translate(0, 0.39, 0), // 顶部通透横扶手栏杆
+    ])
+    const barrierMat = new MeshStandardMaterial({
+      color: 0x3b76b8,
+      transparent: true,
+      opacity: 0.58,
+      roughness: 0.22,
+      metalness: 0.35,
+    })
+    this.disposables.push(barrierMat)
+    this.barrierMesh = new InstancedMesh(barrierGeo, barrierMat, 28)
+    this.barrierMesh.frustumCulled = false
+    this.barrierMesh.visible = false
+    this.group.add(this.barrierMesh)
+
+    // ---- 9. 多地貌复用 3D 建筑/民居/江轮对象池 & 林木对象池 & 旋转风电机组 ----
+    const bldgCount = 44
+    for (let i = 0; i < bldgCount; i++) {
+      this.propSlots.push({
+        side: i % 2 === 0 ? 1 : -1,
+        distX: 22 + ((i * 19) % 78),
+        zBase: (i / bldgCount) * PROP_SPAN,
+        seed: i,
+      })
+    }
+    // 坡屋顶+方体组合几何：矮缩放=白墙黛瓦江南民居；扁长缩放=江面货轮；高耸缩放=现代写字楼
+    const bldgGeo = mergeBufferGeometries([
+      new BoxGeometry(1, 1, 1).translate(0, 0.5, 0),
+      new ConeGeometry(0.76, 0.28, 4).rotateY(Math.PI / 4).translate(0, 1.14, 0),
+    ])
+    const bldgMat = new MeshStandardMaterial({ roughness: 0.75, metalness: 0.15 })
+    this.disposables.push(bldgMat)
+    this.buildingMesh = new InstancedMesh(bldgGeo, bldgMat, bldgCount)
+    this.buildingMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.buildingMesh.frustumCulled = false
+    this.group.add(this.buildingMesh)
+
+    const treeCount = 56
+    for (let i = 0; i < treeCount; i++) {
+      this.treeSlots.push({
+        side: i % 2 === 0 ? 1 : -1,
+        distX: 15 + ((i * 23) % 64),
+        zBase: (i / treeCount) * PROP_SPAN,
+        seed: i,
+      })
+    }
+    const treeGeo = mergeBufferGeometries([
+      new CylinderGeometry(0.16, 0.24, 1.8, 6).translate(0, 0.9, 0),
+      new ConeGeometry(1.5, 3.6, 7).translate(0, 3.2, 0),
+      new ConeGeometry(1.2, 2.8, 7).translate(0, 4.7, 0),
+    ])
+    const treeMat = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 })
+    this.disposables.push(treeMat)
+    this.treeMesh = new InstancedMesh(treeGeo, treeMat, treeCount)
+    this.treeMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.treeMesh.frustumCulled = false
+    const treePalette = [0x3d6b35, 0x4d7c42, 0x2f5a30, 0x5d8a47]
+    for (let i = 0; i < treeCount; i++) {
+      this.treeMesh.setColorAt(i, this.tmpColor.setHex(treePalette[i % treePalette.length]!))
+    }
+    if (this.treeMesh.instanceColor) this.treeMesh.instanceColor.needsUpdate = true
+    this.group.add(this.treeMesh)
+
+    // 风力发电机组（塔筒 + 实时旋转三叶风轮）
+    const windCount = 16
+    for (let i = 0; i < windCount; i++) {
+      this.windSlots.push({
+        side: i % 2 === 0 ? 1 : -1,
+        distX: 36 + ((i * 29) % 85),
+        zBase: (i / windCount) * PROP_SPAN,
+        seed: i,
+      })
+    }
+    const windMat = new MeshStandardMaterial({ color: 0xf0f3f7, roughness: 0.42, metalness: 0.2 })
+    this.disposables.push(windMat)
+    const towerGeo = mergeBufferGeometries([
+      new CylinderGeometry(0.45, 1.15, 34, 8).translate(0, 17, 0),
+      roundedBoxGeometry(1.4, 1.5, 3.2, 0.3, 1).translate(0, 34.4, 0), // 机舱
+    ])
+    this.windTowerMesh = new InstancedMesh(towerGeo, windMat, windCount)
+    this.windTowerMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.windTowerMesh.frustumCulled = false
+
+    const blade1 = new BoxGeometry(0.42, 14.5, 0.14).translate(0, 7.25, 0)
+    const blade2 = blade1.clone().rotateZ((Math.PI * 2) / 3)
+    const blade3 = blade1.clone().rotateZ(-(Math.PI * 2) / 3)
+    const hub = new ConeGeometry(0.75, 1.6, 8).rotateX(Math.PI / 2).translate(0, 0, 0.6)
+    this.windRotorMesh = new InstancedMesh(mergeBufferGeometries([hub, blade1, blade2, blade3]), windMat, windCount)
+    this.windRotorMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.windRotorMesh.frustumCulled = false
+    this.group.add(this.windTowerMesh, this.windRotorMesh)
+
+    // ---- 10. 现代高铁枢纽站台 + 流线型白色鸥翼雨棚 + 站名牌 ----
+    this.stationSignTex = stationSignTexture(STATIONS[0]!)
+    this.stationSignMat = new MeshBasicMaterial({ map: this.stationSignTex })
+    this.disposables.push(this.stationSignTex, this.stationSignMat)
+    this.buildStationPlatform()
+    this.stationGroup.visible = false
+    this.group.add(this.stationGroup)
+
+    // ---- 11. 邻线 700km/h 相对速度交会动车组（流线车头 + 金红飘带 + 发光客窗）----
+    this.passingWinMat = new MeshBasicMaterial({ color: 0xffe6b8 })
+    this.disposables.push(this.passingWinMat)
+    this.buildPassingTrain()
+    this.passingTrainGroup.visible = false
+    this.group.add(this.passingTrainGroup)
+
+    // ---- 12. 实体混凝土隧道洞门 + 隧道衬砌管 ----
     const tunTex = tunnelTexture(textureScale)
     this.disposables.push(tunTex)
     this.tunnelMat = new MeshStandardMaterial({
@@ -313,102 +756,600 @@ export class WindowWorld {
       side: BackSide,
       transparent: true,
       opacity: 0,
-      roughness: 0.9,
+      roughness: 0.88,
     })
-    this.tubeMesh = new Mesh(new CylinderGeometry(7.2, 7.2, 190, 20, 1, true), this.tunnelMat)
+    this.disposables.push(this.tunnelMat)
+    this.tubeMesh = new Mesh(new CylinderGeometry(8.2, 8.2, 210, 22, 1, true), this.tunnelMat)
     this.tubeMesh.rotation.x = Math.PI / 2
+    this.tubeMesh.position.x = -1.8
     this.tubeMesh.visible = false
     this.group.add(this.tubeMesh)
+
+    const portalGeo = mergeBufferGeometries([
+      new BoxGeometry(4.2, 14, 6).translate(5.8, 3.5, 0),
+      new BoxGeometry(4.2, 14, 6).translate(-9.4, 3.5, 0),
+      new BoxGeometry(19.4, 5.5, 6).translate(-1.8, 9.2, 0),
+    ])
+    const portalMat = new MeshStandardMaterial({ color: 0x6c7075, roughness: 0.9 })
+    this.disposables.push(portalMat)
+    this.portalMesh = new Mesh(portalGeo, portalMat)
+    this.portalMesh.visible = false
+    this.group.add(this.portalMesh)
+
+    this.setLayers(layers)
   }
 
-  /** 画质档变化时调整可见层数。 */
+  /** 构建带山脊明暗顶点色的 3D 起伏近山丘陵（左右各一条 520m 连续丘陵带） */
+  private buildRollingHillsGeometry(): ReturnType<typeof mergeBufferGeometries> {
+    const parts = []
+    for (const side of [-1, 1] as const) {
+      const g = new PlaneGeometry(62, 520, 12, 48)
+      g.rotateX(-Math.PI / 2)
+      const pos = g.attributes.position as BufferAttribute
+      const col = new Float32Array(pos.count * 3)
+      for (let i = 0; i < pos.count; i++) {
+        const lx = pos.getX(i) // -31..+31
+        const lz = pos.getZ(i) // -260..+260
+        const edgeFade = Math.sin(((lx + 31) / 62) * Math.PI) // 两端贴地闭合为 0
+        const zAng = ((lz + 260) / 520) * Math.PI * 2
+        const ridge =
+          (Math.sin(zAng * 3 + side) * 0.5 +
+            Math.cos(zAng * 7 - side * 0.6) * 0.32 +
+            0.85) *
+          edgeFade *
+          14.5
+        pos.setY(i, ridge - 5.5)
+        pos.setX(i, lx + side * 56)
+        const shade = 0.58 + Math.min(0.55, ridge / 24)
+        col[i * 3] = shade * 0.88
+        col[i * 3 + 1] = shade * 1.05
+        col[i * 3 + 2] = shade * 0.82
+      }
+      g.setAttribute('color', new BufferAttribute(col, 3))
+      g.computeVertexNormals()
+      parts.push(g)
+    }
+    return mergeBufferGeometries(parts)
+  }
+
+  /** 构建现代高铁枢纽站台与流线型白色鸥翼雨棚 */
+  private buildStationPlatform(): void {
+    const deckTex = platformDeckTexture()
+    const deckMat = new MeshStandardMaterial({ map: deckTex, roughness: 0.72 })
+    const canopyMat = new MeshStandardMaterial({ color: 0xedeff2, roughness: 0.45, metalness: 0.3 })
+    const lightMat = new MeshBasicMaterial({ color: 0xfff3d6 })
+    this.disposables.push(deckTex, deckMat, canopyMat, lightMat)
+
+    // 右侧本线站台（x ∈ [2.25, 10.6]）与左侧对向站台（x ∈ [-14.6, -6.25]）
+    const deckGeo = mergeBufferGeometries([
+      new BoxGeometry(8.3, 1.35, 320).translate(6.4, -0.35, 0),
+      new BoxGeometry(8.3, 1.35, 320).translate(-10.4, -0.35, 0),
+    ])
+    this.stationGroup.add(new Mesh(deckGeo, deckMat))
+
+    const canopyParts: BufferGeometry[] = [
+      // 右侧鸥翼斜挑雨棚顶盖 + 左侧雨棚顶盖
+      new BoxGeometry(9.2, 0.28, 320).rotateZ(0.08).translate(6.4, 4.65, 0),
+      new BoxGeometry(9.2, 0.28, 320).rotateZ(-0.08).translate(-10.4, 4.65, 0),
+    ]
+    const lampParts: BufferGeometry[] = []
+    const signParts: BufferGeometry[] = []
+    for (let sz = -140; sz <= 140; sz += 20) {
+      // Y 型双分叉现代钢结构雨棚立柱
+      canopyParts.push(
+        new CylinderGeometry(0.24, 0.3, 4.8, 10).translate(6.2, 2.1, sz),
+        new CylinderGeometry(0.24, 0.3, 4.8, 10).translate(-10.2, 2.1, sz),
+      )
+      // 站台暖白条形照明灯与立柱深蓝站名牌
+      lampParts.push(
+        new BoxGeometry(0.35, 0.08, 6.5).translate(4.6, 4.42, sz),
+        new BoxGeometry(0.35, 0.08, 6.5).translate(-8.6, 4.42, sz),
+      )
+      if (sz % 40 === 0) {
+        signParts.push(
+          new BoxGeometry(0.12, 0.62, 2.4).translate(5.2, 2.55, sz),
+          new BoxGeometry(0.12, 0.62, 2.4).translate(-9.2, 2.55, sz),
+        )
+      }
+    }
+    this.stationGroup.add(
+      new Mesh(mergeBufferGeometries(canopyParts), canopyMat),
+      new Mesh(mergeBufferGeometries(lampParts), lightMat),
+      new Mesh(mergeBufferGeometries(signParts), this.stationSignMat),
+    )
+  }
+
+  /** 构建邻线（x = -4.15）对向高速会车动车组模型（64m 流线型编组） */
+  private buildPassingTrain(): void {
+    const bodyMat = new MeshStandardMaterial({ color: 0xefede8, roughness: 0.25, metalness: 0.25 })
+    const stripeMat = new MeshStandardMaterial({ color: 0xc2252b, roughness: 0.3, metalness: 0.3 })
+    this.disposables.push(bodyMat, stripeMat)
+
+    const bodyGeo = mergeBufferGeometries([
+      roundedBoxGeometry(3.26, 3.65, 54, 0.55, 2).translate(0, 1.05, 0),
+      // 前后流线子弹头鼻锥
+      new ConeGeometry(1.62, 7.5, 12).rotateX(Math.PI / 2).scale(1, 0.88, 1).translate(0, 0.62, 30.5),
+      new ConeGeometry(1.62, 7.5, 12).rotateX(-Math.PI / 2).scale(1, 0.88, 1).translate(0, 0.62, -30.5),
+    ])
+    const stripeGeo = new BoxGeometry(3.31, 0.36, 55).translate(0, 1.28, 0)
+    const winGeo = new BoxGeometry(3.33, 0.72, 50).translate(0, 1.42, 0)
+
+    this.passingTrainGroup.position.x = -4.15
+    this.passingTrainGroup.add(
+      new Mesh(bodyGeo, bodyMat),
+      new Mesh(stripeGeo, stripeMat),
+      new Mesh(winGeo, this.passingWinMat),
+    )
+  }
+
+  get currentStation(): string {
+    return STATIONS[this.stationIdx % STATIONS.length] ?? '江南新城'
+  }
+
+  get nextStation(): string {
+    return STATIONS[(this.stationIdx + 1) % STATIONS.length] ?? '云梦泽北'
+  }
+
+  get biomeLabel(): string {
+    if (this.tunnel.amount > 0.45) return '穿山隧道'
+    if (this.journeyPhase !== 'cruising' && this.stationGroup.visible) return `${this.nextStation}站`
+    return BIOME_LABELS[this.currentBiome]
+  }
+
+  /** 画质档变化时调整远中景层可见度：中档（主流安卓）保留完整远山、夜景与地貌主体；低档仅裁减 3D 密集散景。 */
   setLayers(n: 1 | 2 | 3): void {
     this.layers = n
-    this.fieldMesh.visible = n >= 2
-    this.mountainMesh.visible = n >= 3
-    this.townMesh.visible = n >= 3
+    this.hillsMesh.visible = n >= 2
+    this.buildingMesh.visible = n >= 2
+    this.treeMesh.visible = n >= 2
+  }
+
+  /** 手动选择窗外地貌或恢复自动巡礼。 */
+  setBiome(mode: BiomeId | 'auto'): void {
+    this.biomeMode = mode
+    if (mode !== 'auto') {
+      this.currentBiome = mode
+      this.biomeTimer = 40
+    }
+  }
+
+  /** 立即触发前方进站停靠流程（菜单快捷体验或旅程循环自动调用）。 */
+  triggerStationStop(): void {
+    if (this.journeyPhase !== 'cruising' || this.tunnel.phase !== 'idle') return
+    this.refreshStationSign(this.nextStation)
+    this.journeyPhase = 'approaching'
+    this.stationZ = 340
+  }
+
+  private refreshStationSign(name: string): void {
+    const nextTex = stationSignTexture(name)
+    this.stationSignMat.map = nextTex
+    this.stationSignMat.needsUpdate = true
+    this.stationSignTex.dispose()
+    this.stationSignTex = nextTex
+  }
+
+  /** 按 24h 天空通道重绘轻量大气渐变 + 霞光云带 + 夜间星点（仅色彩变化超阈值时触发）。 */
+  private updateSkyCanvas(ch: DayNightChannels, tunnelAmt: number): void {
+    const dim = 1 - tunnelAmt * 0.95
+    const key =
+      `${Math.round(ch.skyTop[0] * 40)},${Math.round(ch.skyTop[1] * 40)},${Math.round(ch.skyTop[2] * 40)}|` +
+      `${Math.round(ch.skyHorizon[0] * 40)},${Math.round(ch.skyHorizon[1] * 40)},${Math.round(ch.skyHorizon[2] * 40)}|` +
+      `${Math.round(dim * 30)}|${Math.round(ch.stars * 10)}`
+    if (key === this.lastSkyKey) return
+    this.lastSkyKey = key
+
+    const ctx = this.skyCtx
+    const w = this.skyCanvas.width
+    const h = this.skyCanvas.height
+    const top: RgbTuple = [ch.skyTop[0] * dim, ch.skyTop[1] * dim, ch.skyTop[2] * dim]
+    const mid: RgbTuple = [ch.skyMid[0] * dim, ch.skyMid[1] * dim, ch.skyMid[2] * dim]
+    const hor: RgbTuple = [ch.skyHorizon[0] * dim, ch.skyHorizon[1] * dim, ch.skyHorizon[2] * dim]
+
+    const g = ctx.createLinearGradient(0, 0, 0, h)
+    g.addColorStop(0, rgbCss(top))
+    g.addColorStop(0.52, rgbCss(mid))
+    g.addColorStop(0.82, rgbCss(hor))
+    g.addColorStop(1, rgbCss(mid))
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, w, h)
+
+    // 柔和层云/晚霞流云（受地平线霞光染色：夕阳呈火烧金橙色，正午呈洁白轻云）
+    if (dim > 0.15) {
+      const cloudAlpha = Math.max(0.06, Math.min(0.42, (1 - ch.stars * 0.85) * 0.36))
+      const cloudCol: RgbTuple = [
+        Math.min(1, hor[0] * 1.12 + 0.08 * dim),
+        Math.min(1, hor[1] * 1.06 + 0.08 * dim),
+        Math.min(1, hor[2] * 1.04 + 0.08 * dim),
+      ]
+      ctx.fillStyle = rgbCss(cloudCol, cloudAlpha)
+      for (let i = 0; i < 14; i++) {
+        const cx = ((i * 19) % w) - 8
+        const cy = h * (0.34 + (i % 5) * 0.085)
+        const cw = 14 + (i % 4) * 8
+        const ch2 = 2.5 + (i % 3) * 1.5
+        ctx.fillRect(cx, cy, cw, ch2)
+      }
+    }
+
+    // 夜晚星点
+    if (ch.stars > 0.1 && tunnelAmt < 0.4) {
+      ctx.fillStyle = `rgba(240, 246, 255, ${(ch.stars * 0.8 * dim).toFixed(2)})`
+      for (let s = 0; s < 26; s++) {
+        const sx = (s * 23 + 7) % w
+        const sy = (s * 17 + 5) % Math.round(h * 0.52)
+        ctx.fillRect(sx, sy, 1.2, 1.2)
+      }
+    }
+
+    this.skyTex.needsUpdate = true
   }
 
   update(dt: number, ch: DayNightChannels): void {
-    this.scroll += SPEED * dt
+    this.stationChimePulse = false
 
-    // ---- 隧道状态机：等待 60–120s（首次提前）→ 进入 → 持续 6–12s → 退出 ----
+    // ---- 1. 旅程速度与进出站状态机（350 km/h 巡航 ⇄ 站台停靠）----
+    switch (this.journeyPhase) {
+      case 'cruising':
+        this.speedKmh = approach(this.speedKmh, CRUISE_KMH, 42, dt)
+        this.journeyTimer -= dt
+        if (this.journeyTimer <= 0 && this.tunnel.phase === 'idle') {
+          this.triggerStationStop()
+        }
+        break
+      case 'approaching': {
+        // 按剩余距离平滑制动到站台中心（stationZ → 0）
+        const dist = Math.max(0, this.stationZ)
+        const targetKmh = Math.max(12, Math.min(CRUISE_KMH, Math.sqrt(dist * 2.3) * 13.5))
+        this.speedKmh = approach(this.speedKmh, dist < 1.2 ? 0 : targetKmh, 85, dt)
+        const stepM = this.speedKmh * KMH_TO_MS * dt
+        this.stationZ -= stepM
+        if (this.stationZ <= 0.4 || this.speedKmh <= 1) {
+          this.stationZ = 0
+          this.speedKmh = 0
+          this.journeyPhase = 'stopped'
+          this.journeyTimer = 7.5 // 停站 7.5 秒供乘客欣赏站台
+          this.stationIdx = (this.stationIdx + 1) % STATIONS.length
+          this.stationChimePulse = true
+        }
+        break
+      }
+      case 'stopped':
+        this.speedKmh = 0
+        this.journeyTimer -= dt
+        if (this.journeyTimer <= 0) {
+          this.journeyPhase = 'departing'
+          this.stationChimePulse = true
+        }
+        break
+      case 'departing':
+        this.speedKmh = approach(this.speedKmh, CRUISE_KMH, 44, dt)
+        this.stationZ -= this.speedKmh * KMH_TO_MS * dt
+        if (this.stationZ < -260 && this.speedKmh >= CRUISE_KMH - 2) {
+          this.journeyPhase = 'cruising'
+          this.journeyTimer = 92 + Math.random() * 25
+        }
+        break
+    }
+
+    const speedMs = this.speedKmh * KMH_TO_MS
+    this.scroll += speedMs * dt
+
+    // 站台可见性与滑动定位
+    const showStation =
+      this.journeyPhase !== 'cruising' || (this.stationZ > -260 && this.stationZ < 350)
+    this.stationGroup.visible = showStation && this.stationZ > -255 && this.stationZ < 345
+    if (this.stationGroup.visible) {
+      this.stationGroup.position.z = this.stationZ
+    }
+
+    // ---- 2. 五大地貌导演轮换与平滑权重插值 ----
+    if (this.biomeMode === 'auto' && this.journeyPhase === 'cruising' && this.tunnel.phase === 'idle') {
+      this.biomeTimer -= dt
+      if (this.biomeTimer <= 0) {
+        this.biomeTimer = 32 + Math.random() * 12
+        const curIdx = BIOME_ORDER.indexOf(this.currentBiome)
+        this.currentBiome = BIOME_ORDER[(curIdx + 1) % BIOME_ORDER.length] ?? 'waterTown'
+        // 切入翠微丘陵地貌后不久安排一次穿山隧道体验
+        if (this.currentBiome === 'hillsTunnel' && this.tunnel.timer > 10) {
+          this.tunnel.timer = 7
+        }
+      }
+    }
+
+    const b = this.currentBiome
+    const fadeRate = 0.45
+    this.wWater = approach(this.wWater, b === 'waterTown' ? 0.36 : b === 'riverBridge' ? 0.96 : 0, fadeRate, dt)
+    this.wBridge = approach(this.wBridge, b === 'riverBridge' ? 1 : 0, fadeRate * 1.3, dt)
+    this.wHills = approach(this.wHills, b === 'hillsTunnel' ? 1 : b === 'waterTown' ? 0.28 : 0.06, fadeRate, dt)
+    this.wWind = approach(this.wWind, b === 'windPlains' ? 1 : 0, fadeRate, dt)
+    this.wCity = approach(this.wCity, b === 'metroCity' || this.stationGroup.visible ? 1 : 0, fadeRate, dt)
+
+    // ---- 3. 隧道状态机（带实体混凝土隧道洞门迎面扑入动画）----
     const T = this.tunnel
     switch (T.phase) {
       case 'idle':
-        T.timer -= dt
-        if (T.timer <= 0) T.phase = 'entering'
+        if (this.journeyPhase === 'cruising' && this.speedKmh > 200) {
+          T.timer -= dt
+          if (T.timer <= 0) {
+            T.phase = 'entering'
+            this.portalZ = 165
+          }
+        }
         break
       case 'entering':
-        T.amount = Math.min(1, T.amount + dt / 1.4)
+        this.portalZ -= speedMs * dt
+        T.amount = Math.min(1, T.amount + dt / 1.25)
         if (T.amount >= 1) {
           T.phase = 'inside'
-          T.timer = 6 + Math.random() * 6
+          T.timer = 5.5 + Math.random() * 4.5
         }
         break
       case 'inside':
         T.timer -= dt
-        if (T.timer <= 0) T.phase = 'exiting'
+        if (T.timer <= 0) {
+          T.phase = 'exiting'
+          this.portalZ = 95
+        }
         break
       case 'exiting':
-        T.amount = Math.max(0, T.amount - dt / 1.4)
+        this.portalZ -= speedMs * dt
+        T.amount = Math.max(0, T.amount - dt / 1.25)
         if (T.amount <= 0) {
           T.phase = 'idle'
-          T.timer = 60 + Math.random() * 60
+          T.timer = 65 + Math.random() * 45
         }
         break
     }
-
-    // ---- 亮度合成：昼夜 × 隧道 ----
-    const bright = Math.max(0.02, ch.windowWorld * (1 - T.amount * 0.96))
-    this.tmpColor.setScalar(bright)
-    this.skyMat.color.copy(this.tmpColor).multiplyScalar(1.15)
-    this.groundMat.color.copy(this.tmpColor)
-    this.deckMat.color.copy(this.tmpColor)
-    this.fieldMat.color.copy(this.tmpColor)
-    this.mountainMat.color.copy(this.tmpColor)
-    this.townMat.opacity = ch.townLights * (1 - T.amount)
-    this.townMesh.visible = this.layers >= 3 && this.townMat.opacity > 0.01
-    this.poleMesh.visible = bright > 0.25
-
-    // ---- 隧道管 ----
     this.tubeMesh.visible = T.amount > 0.01
     this.tunnelMat.opacity = T.amount
+    this.portalMesh.visible = (T.phase === 'entering' || T.phase === 'exiting') && this.portalZ > -25
+    if (this.portalMesh.visible) this.portalMesh.position.z = this.portalZ
 
-    // ---- 贴图滚动（各层视差系数 = 距离反比）----
-    if (this.groundMat.map) this.groundMat.map.offset.x = -(this.scroll / 400) * 3
-    if (this.fieldMat.map) this.fieldMat.map.offset.x = -(this.scroll / 520) * 3 * 0.55
-    if (this.mountainMat.map) this.mountainMat.map.offset.x = -(this.scroll / 900) * 2 * 0.2
-    if (this.townMat.map) this.townMat.map.offset.x = -(this.scroll / 700) * 0.6
-    if (this.tunnelMat.map) this.tunnelMat.map.offset.x = -(this.scroll / 190) * 8
+    // ---- 4. 邻线 700km/h 对向高铁呼啸会车 ----
+    this.passingTrainPulse = Math.max(0, this.passingTrainPulse - dt * 2.6)
+    if (!this.meetActive) {
+      if (this.journeyPhase === 'cruising' && T.phase === 'idle' && this.speedKmh > 240) {
+        this.meetTimer -= dt
+        if (this.meetTimer <= 0) {
+          this.meetActive = true
+          this.meetZ = 240
+        }
+      }
+    } else {
+      const relSpeedMs = speedMs + 97.2 // 对向同样 350km/h → 相对 ~194.4 m/s
+      const prevZ = this.meetZ
+      this.meetZ -= relSpeedMs * dt
+      if ((prevZ > 24 && this.meetZ <= 24) || Math.abs(this.meetZ) < 28) {
+        this.passingTrainPulse = 1
+      }
+      if (this.meetZ < -240) {
+        this.meetActive = false
+        this.meetTimer = 42 + Math.random() * 32
+      }
+    }
+    this.passingTrainGroup.visible = this.meetActive
+    if (this.meetActive) {
+      this.passingTrainGroup.position.z = this.meetZ
+      const winGlow = ch.townLights > 0.3 ? 1.0 : 0.25
+      this.passingWinMat.color.setRGB(winGlow, winGlow * 0.9, winGlow * 0.72)
+    }
 
-    // ---- 电杆/悬臂回收滚动 ----
-    let i = 0
-    for (const side of [-1, 1]) {
-      this.quatTmp.setFromAxisAngle(AXIS_Y, side === 1 ? Math.PI : 0) // 右侧悬臂镜像朝内
+    // ---- 5. 24h 天空、大气雾色与昼夜/隧道亮度合成 ----
+    this.updateSkyCanvas(ch, T.amount)
+    const bright = Math.max(0.03, ch.windowWorld * (1 - T.amount * 0.95))
+    const ar = bright * ch.atmosphereTint[0]
+    const ag = bright * ch.atmosphereTint[1]
+    const ab = bright * ch.atmosphereTint[2]
+
+    this.terrainMat.color.setRGB(ar, ag, ab)
+    this.trackMat.color.setRGB(ar, ag, ab)
+    this.mountainMat.color.setRGB(
+      Math.min(1.2, ar * 0.92 + ch.skyHorizon[0] * 0.22 * (1 - T.amount)),
+      Math.min(1.2, ag * 0.92 + ch.skyHorizon[1] * 0.22 * (1 - T.amount)),
+      Math.min(1.2, ab * 0.96 + ch.skyHorizon[2] * 0.22 * (1 - T.amount)),
+    )
+
+    // 江河水面：跨江大桥/水乡激活，日落与朝霞时映射天际金橙波光
+    this.waterMesh.visible = this.wWater > 0.02
+    if (this.waterMesh.visible) {
+      this.waterMat.opacity = this.wWater
+      this.waterMat.color.setRGB(
+        Math.min(1.25, ar * 0.7 + ch.skyHorizon[0] * 0.55 * (1 - T.amount)),
+        Math.min(1.25, ag * 0.78 + ch.skyHorizon[1] * 0.45 * (1 - T.amount)),
+        Math.min(1.25, ab * 0.88 + ch.skyHorizon[2] * 0.4 * (1 - T.amount)),
+      )
+    }
+
+    // 立体丘陵随地貌权重平滑升降（避免生硬闪现）
+    if (this.layers >= 2) {
+      this.hillsMesh.visible = this.wHills > 0.03 && T.amount < 0.95
+      this.hillsMesh.scale.y = Math.max(0.05, this.wHills)
+      this.hillsMesh.position.y = -4.2 * (1 - this.wHills)
+    }
+
+    // 夜晚万家灯火（现代都市地貌时密度与亮度增强）
+    const cityBoost = 0.55 + this.wCity * 0.45
+    this.townMat.opacity = ch.townLights * cityBoost * (1 - T.amount) * (1 - this.wBridge * 0.65)
+    this.townMesh.visible = this.townMat.opacity > 0.015
+
+    this.poleMesh.visible = T.amount < 0.92
+    this.wireMesh.visible = T.amount < 0.92 && bright > 0.12
+
+    // ---- 6. 多层视差纹理滚动 ----
+    if (this.trackMat.map) this.trackMat.map.offset.y = (this.scroll / 460) * 18
+    if (this.terrainMat.map) this.terrainMat.map.offset.y = (this.scroll / 560) * 2
+    if (this.waterMat.map) {
+      this.waterMat.map.offset.y = (this.scroll / 560) * 3
+      this.waterMat.map.offset.x = (performance.now() * 0.00004) % 1
+    }
+    if (this.mountainMat.map) this.mountainMat.map.offset.x = -(this.scroll / 920) * 2 * 0.14
+    if (this.townMat.map) this.townMat.map.offset.x = -(this.scroll / 740) * 2 * 0.35
+    if (this.tunnelMat.map) this.tunnelMat.map.offset.x = -(this.scroll / 210) * 9
+
+    // ---- 7. 接触网电杆 & 高架桥墩循环滚动 ----
+    let idx = 0
+    for (const side of [-1, 1] as const) {
+      const poleX = side === 1 ? 2.95 : -6.48
+      this.quatTmp.setFromAxisAngle(AXIS_Y, side === 1 ? 0 : Math.PI)
       for (let k = 0; k < POLE_PER_SIDE; k++) {
         const z = wrap(k * POLE_SPACING - this.scroll, POLE_SPAN) - POLE_SPAN / 2
-        this.mTmp.compose(this.posTmp.set(side * 6.2, -0.6, z), this.quatTmp, this.scaleOne)
-        this.poleMesh.setMatrixAt(i, this.mTmp)
-        i++
+        this.mTmp.compose(this.posTmp.set(poleX, -1.1, z), this.quatTmp, this.scaleOne)
+        this.poleMesh.setMatrixAt(idx++, this.mTmp)
       }
     }
     this.poleMesh.instanceMatrix.needsUpdate = true
 
-    // ---- 桥墩滚动 ----
-    i = 0
-    for (const side of [-1, 1]) {
+    idx = 0
+    this.quatTmp.identity()
+    for (const side of [-1, 1] as const) {
+      const pierX = side === 1 ? 1.2 : -4.9
       for (let k = 0; k < PIER_PER_SIDE; k++) {
         const z = wrap(k * PIER_SPACING - this.scroll, PIER_SPAN) - PIER_SPAN / 2
-        this.mTmp.compose(this.posTmp.set(side * 4.0, -9.2, z), this.quatTmp, this.scaleOne)
-        this.pierMesh.setMatrixAt(i, this.mTmp)
-        i++
+        this.mTmp.compose(this.posTmp.set(pierX, 0, z), this.quatTmp, this.scaleOne)
+        this.pierMesh.setMatrixAt(idx++, this.mTmp)
       }
     }
     this.pierMesh.instanceMatrix.needsUpdate = true
+
+    // ---- 8. 跨江特大桥斜拉索主塔（riverBridge）----
+    this.bridgeMesh.visible = this.wBridge > 0.04 && T.amount < 0.92
+    if (this.bridgeMesh.visible) {
+      const bridgeSpan = 360
+      let bi = 0
+      for (const side of [-1, 1] as const) {
+        const bx = side === 1 ? 3.5 : -7.3
+        for (let k = 0; k < 3; k++) {
+          const z = wrap(k * 120 - this.scroll, bridgeSpan) - bridgeSpan / 2
+          this.mTmp.compose(
+            this.posTmp.set(bx, -1.5 - (1 - this.wBridge) * 28, z),
+            this.quatTmp,
+            this.scaleTmp.set(1, Math.max(0.1, this.wBridge), 1),
+          )
+          this.bridgeMesh.setMatrixAt(bi++, this.mTmp)
+        }
+      }
+      this.bridgeMesh.instanceMatrix.needsUpdate = true
+    }
+
+    // ---- 9. 城市低矮通透护栏（metroCity 巡航段激活，顶高远低于窗台绝不挡景）----
+    const barrierVis = this.wCity * (this.stationGroup.visible ? 0 : 1)
+    this.barrierMesh.visible = barrierVis > 0.08 && T.amount < 0.9
+    if (this.barrierMesh.visible) {
+      const bSpan = 160
+      for (let k = 0; k < 14; k++) {
+        const z = wrap(k * 3.9 - this.scroll, bSpan) - bSpan / 2
+        this.quatTmp.identity()
+        this.mTmp.compose(
+          this.posTmp.set(2.74, -0.54, z),
+          this.quatTmp,
+          this.scaleTmp.set(1, barrierVis, 1),
+        )
+        this.barrierMesh.setMatrixAt(k * 2, this.mTmp)
+        this.quatTmp.setFromAxisAngle(AXIS_Y, Math.PI)
+        this.mTmp.compose(
+          this.posTmp.set(-6.34, -0.54, z),
+          this.quatTmp,
+          this.scaleTmp.set(1, barrierVis, 1),
+        )
+        this.barrierMesh.setMatrixAt(k * 2 + 1, this.mTmp)
+      }
+      this.barrierMesh.instanceMatrix.needsUpdate = true
+    }
+
+    // 低档（layers === 1）跳过中景 3D 散景矩阵刷新，进一步节省低端机 CPU
+    if (this.layers < 2) {
+      this.windTowerMesh.visible = false
+      this.windRotorMesh.visible = false
+      return
+    }
+
+    // ---- 10. 3D 建筑/江南民居/江轮对象池（按当前地貌形态实时塑形）----
+    const showProps = T.amount < 0.92 && (b === 'waterTown' || b === 'metroCity' || b === 'riverBridge')
+    this.buildingMesh.visible = showProps
+    if (showProps) {
+      for (let i = 0; i < this.propSlots.length; i++) {
+        const slot = this.propSlots[i]!
+        const z = wrap(slot.zBase - this.scroll * 0.88, PROP_SPAN) - PROP_SPAN / 2
+        const x = slot.side * (slot.distX + (slot.side === -1 ? 4 : 0))
+        this.quatTmp.setFromAxisAngle(AXIS_Y, (slot.seed % 4) * 0.4)
+        if (b === 'metroCity') {
+          const h = 18 + (slot.seed % 6) * 11
+          const w = 7 + (slot.seed % 3) * 3.5
+          this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(w, h, w))
+          this.buildingMesh.setColorAt(
+            i,
+            this.tmpColor.setHex(slot.seed % 2 === 0 ? 0x5d728a : 0x7c8694),
+          )
+        } else if (b === 'riverBridge') {
+          // 江面远景航行货轮（仅保留稀疏船只）
+          const activeShip = slot.seed % 5 === 0 ? 1 : 0.001
+          this.quatTmp.identity()
+          this.mTmp.compose(
+            this.posTmp.set(x * 1.15, -5.3, z),
+            this.quatTmp,
+            this.scaleTmp.set(4.2 * activeShip, 2.2 * activeShip, 18 * activeShip),
+          )
+          this.buildingMesh.setColorAt(i, this.tmpColor.setHex(0x37495c))
+        } else {
+          // 江南水乡：白墙黛瓦坡屋顶民居群落
+          const w = 4.6 + (slot.seed % 3) * 1.6
+          const h = 3.8 + (slot.seed % 2) * 1.8
+          this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(w, h, w * 1.25))
+          this.buildingMesh.setColorAt(
+            i,
+            this.tmpColor.setHex(slot.seed % 3 === 0 ? 0xd8d6cf : 0xe6e3da),
+          )
+        }
+        this.buildingMesh.setMatrixAt(i, this.mTmp)
+      }
+      this.buildingMesh.instanceMatrix.needsUpdate = true
+      if (this.buildingMesh.instanceColor) this.buildingMesh.instanceColor.needsUpdate = true
+    }
+
+    // ---- 11. 3D 林木群落（水乡 / 丘陵茂密，跨江大桥隐藏）----
+    const treeScale = b === 'riverBridge' ? 0 : b === 'hillsTunnel' ? 1.35 : b === 'waterTown' ? 1.0 : 0.55
+    this.treeMesh.visible = treeScale > 0.05 && T.amount < 0.92
+    if (this.treeMesh.visible) {
+      this.quatTmp.identity()
+      for (let i = 0; i < this.treeSlots.length; i++) {
+        const slot = this.treeSlots[i]!
+        const z = wrap(slot.zBase - this.scroll * 0.92, PROP_SPAN) - PROP_SPAN / 2
+        const x = slot.side * (slot.distX + (slot.side === -1 ? 4 : 0))
+        const s = (0.85 + (slot.seed % 4) * 0.25) * treeScale
+        this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(s, s, s))
+        this.treeMesh.setMatrixAt(i, this.mTmp)
+      }
+      this.treeMesh.instanceMatrix.needsUpdate = true
+    }
+
+    // ---- 12. 北方旷野白色风力发电机矩阵（三叶风轮实时匀速旋转）----
+    const showWind = this.wWind > 0.04 && T.amount < 0.92
+    this.windTowerMesh.visible = showWind
+    this.windRotorMesh.visible = showWind
+    if (showWind) {
+      this.rotorAngle = (this.rotorAngle + dt * 1.85) % (Math.PI * 2)
+      for (let i = 0; i < this.windSlots.length; i++) {
+        const slot = this.windSlots[i]!
+        const z = wrap(slot.zBase - this.scroll * 0.85, PROP_SPAN) - PROP_SPAN / 2
+        const x = slot.side * (slot.distX + 10)
+        const s = this.wWind * (0.85 + (slot.seed % 3) * 0.15)
+        // 面向列车略带偏角，让乘客清晰看见三叶风轮旋转轮廓
+        this.quatTmp.setFromAxisAngle(AXIS_Y, slot.side === 1 ? -Math.PI * 0.38 : Math.PI * 0.38)
+        this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(s, s, s))
+        this.windTowerMesh.setMatrixAt(i, this.mTmp)
+
+        this.quatRotor.setFromAxisAngle(AXIS_Z, this.rotorAngle + slot.seed * 0.7)
+        this.mRotor.compose(this.posTmp.set(0, 34.4, 1.65), this.quatRotor, this.scaleOne)
+        this.mRotor.premultiply(this.mTmp)
+        this.windRotorMesh.setMatrixAt(i, this.mRotor)
+      }
+      this.windTowerMesh.instanceMatrix.needsUpdate = true
+      this.windRotorMesh.instanceMatrix.needsUpdate = true
+    }
   }
 
   dispose(): void {
-    for (const t of this.disposables) t.dispose()
+    for (const d of this.disposables) d.dispose()
   }
 }

@@ -47,32 +47,32 @@ export function detectTier(s: DeviceSignals): Tier {
   return 'mid'
 }
 
-/** 档位 → 渲染预算。低档 dpr<=1.5、无阴影无后处理；中档 dpr<=2 + 512 阴影；高档全开。 */
+/** 档位 → 渲染预算。低档 dpr<=1.15、无实时阴影；中档 dpr<=1.5、关闭昂贵实时阴影（改用烘焙顶点 AO + 软阴影贴片）并开色调映射；高档全开。 */
 export function qualityForTier(tier: Tier): QualitySettings {
   switch (tier) {
     case 'low':
       return {
         tier,
-        dprCap: 1.5,
+        dprCap: 1.15,
         shadows: false,
         shadowMapSize: 0,
         sceneryLayers: 1,
         sway: 0,
         antialias: false,
-        toneMapping: false,
+        toneMapping: true,
         fpsCap: 30,
         textureScale: 0.5,
       }
     case 'mid':
       return {
         tier,
-        dprCap: 2,
-        shadows: true,
-        shadowMapSize: 512,
+        dprCap: 1.5,
+        shadows: false,
+        shadowMapSize: 0,
         sceneryLayers: 2,
-        sway: 0.45,
+        sway: 0.6,
         antialias: false,
-        toneMapping: false,
+        toneMapping: true,
         fpsCap: 30,
         textureScale: 0.75,
       }

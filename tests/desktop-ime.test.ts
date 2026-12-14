@@ -88,3 +88,79 @@ describe('单击即产生移动输入（真机反馈 #5 契约：首次 keydown 
     expect(dc.input().strafe).toBe(1)
   })
 })
+
+describe('沙盒 iframe 禁用 Pointer Lock 优雅降级（无红框报错 + 鼠标拖拽视角 + 光标直点）', () => {
+  it('requestPointerLock 返回 rejected Promise 或同步抛错时均被安全拦截，并回退到 onInteractAt', async () => {
+    const canvasListeners = new Map<string, (e: Partial<MouseEvent>) => void>()
+    const docListeners = new Map<string, (e: Partial<MouseEvent>) => void>()
+    const winListeners = new Map<string, (e: Partial<MouseEvent>) => void>()
+    const g = globalThis as unknown as Record<string, unknown>
+    g.window = {
+      addEventListener(type: string, cb: (e: Partial<MouseEvent>) => void) {
+        winListeners.set(type, cb)
+      },
+      removeEventListener(): void {},
+    }
+    g.document = {
+      addEventListener(type: string, cb: (e: Partial<MouseEvent>) => void) {
+        docListeners.set(type, cb)
+      },
+      removeEventListener(): void {},
+    }
+
+    const mockCanvas = {
+      addEventListener(type: string, cb: (e: Partial<MouseEvent>) => void) {
+        canvasListeners.set(type, cb)
+      },
+      removeEventListener(): void {},
+      requestPointerLock: () =>
+        Promise.reject(
+          new Error(
+            "Failed to execute 'requestPointerLock' on 'Element': Blocked pointer lock on an element because the element's frame is sandboxed",
+          ),
+        ),
+    } as unknown as HTMLCanvasElement
+
+    let blockedCount = 0
+    const clicks: [number, number][] = []
+    const looks: [number, number][] = []
+    const dc = new DesktopControls(mockCanvas, {
+      onLook: (dx, dy) => looks.push([dx, dy]),
+      onInteract() {},
+      onInteractAt: (x, y) => clicks.push([x, y]),
+      onPointerLockBlocked: () => {
+        blockedCount++
+      },
+      onToggleFly() {},
+      onToggleDayNight() {},
+      onMenu() {},
+      onActivity() {},
+    })
+
+    // 1) 首次点击：沙盒拒绝 pointer lock → Promise rejection 被内部吞掉，自动进入沙盒光标模式并触发该点交互
+    canvasListeners.get('click')?.({ clientX: 320, clientY: 240 })
+    await Promise.resolve()
+    expect(dc.pointerLockBlocked).toBe(true)
+    expect(blockedCount).toBe(1)
+    expect(clicks).toEqual([[320, 240]])
+
+    // 2) 沙盒模式下按住左键拖拽 >= 5px → 驱动 onLook 转视角，且松开后的尾随 click 不误触交互
+    canvasListeners.get('mousedown')?.({ button: 0, clientX: 400, clientY: 300 })
+    docListeners.get('mousemove')?.({ clientX: 425, clientY: 290 })
+    winListeners.get('mouseup')?.({})
+    canvasListeners.get('click')?.({ clientX: 425, clientY: 290 })
+    expect(looks).toEqual([[25, -10]])
+    expect(clicks).toHaveLength(1) // 拖拽收尾 click 被抑制
+
+    // 3) 沙盒模式下原地单击 → 直接按光标坐标触发交互，不再调 requestPointerLock
+    canvasListeners.get('mousedown')?.({ button: 0, clientX: 510, clientY: 360 })
+    winListeners.get('mouseup')?.({})
+    canvasListeners.get('click')?.({ clientX: 510, clientY: 360 })
+    expect(clicks).toEqual([
+      [320, 240],
+      [510, 360],
+    ])
+    expect(blockedCount).toBe(1)
+    dc.dispose()
+  })
+})

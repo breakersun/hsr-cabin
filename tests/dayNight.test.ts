@@ -73,4 +73,24 @@ describe('DayNightController 昼夜切换', () => {
     d.update(0.02)
     expect(d.isNight).toBe(true)
   })
+
+  it('24h 时段预设（夕阳/清晨）输出低太阳仰角、暖金霞光色温与格式化时钟', () => {
+    const d = new DayNightController(0.8)
+    d.setPreset('sunset')
+    d.update(0.85)
+    const sunset = d.sample()
+    expect(d.periodLabel).toBe('金色夕阳')
+    expect(d.clockText).toMatch(/^17:\d{2}$/)
+    expect(sunset.sunElevation).toBeLessThan(0.25)
+    expect(sunset.sunElevation).toBeGreaterThan(0.05)
+    expect(sunset.sunColor[0]).toBeGreaterThan(sunset.sunColor[2] + 0.5) // 明显暖金偏红
+
+    // 开启自动流逝后时刻平滑向前推进并跨午夜循环
+    d.autoCycle = true
+    d.cycleDurationSec = 24 // 1s = 1h
+    d.setHour(23.5)
+    d.update(1.2)
+    expect(d.hour).toBeCloseTo(0.7, 3)
+    expect(d.isNight).toBe(true)
+  })
 })

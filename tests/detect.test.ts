@@ -65,13 +65,16 @@ describe('qualityForTier 档位预算', () => {
     expect(q.sceneryLayers).toBe(1)
     expect(q.sway).toBe(0)
     expect(q.fpsCap).toBe(30)
+    expect(q.toneMapping).toBe(true)
   })
 
-  it('中档：dpr<=2、512 低分辨率阴影贴图', () => {
+  it('中档（主流安卓）：dpr<=1.5、关闭昂贵实时阴影（改用烘焙 AO）、开启色调映射', () => {
     const q = qualityForTier('mid')
-    expect(q.dprCap).toBeLessThanOrEqual(2)
-    expect(q.shadows).toBe(true)
-    expect(q.shadowMapSize).toBeLessThanOrEqual(512)
+    expect(q.dprCap).toBeLessThanOrEqual(1.5)
+    expect(q.shadows).toBe(false)
+    expect(q.shadowMapSize).toBe(0)
+    expect(q.sceneryLayers).toBe(2)
+    expect(q.toneMapping).toBe(true)
   })
 
   it('高档：全开（1024 阴影、3 层景、60fps 目标），dpr 仍硬性 <= 2（平板红线）', () => {

@@ -22,7 +22,7 @@ import { makeAabb, type AABB } from '../physics/collision'
 import { DoorMachine } from '../interaction/machines'
 import { CAR } from './cabin'
 import type { MaterialLibrary } from './materials'
-import { mergedBoxMesh, type BoxSpec } from './geo'
+import { mergeBufferGeometries, mergedBoxMesh, roundedBoxGeometry, type BoxSpec } from './geo'
 
 const EASE = (t: number): number => 1 - (1 - t) * (1 - t) // easeOut
 
@@ -48,20 +48,29 @@ export class DoorSystem {
 
   constructor(ids: { id: string; z: number }[], mats: MaterialLibrary) {
     const n = ids.length
-    const panelMat = new MeshStandardMaterial({ color: 0xd6d2c8, roughness: 0.5, metalness: 0.35 })
+    const panelMat = new MeshStandardMaterial({ color: 0xdedad0, roughness: 0.42, metalness: 0.42 })
     const panelH = CAR.doorH - 0.06
-    // 几何预平移：原点在门中缝，饰条/观察窗的偏移直接烘进各自几何
-    const panelGeo = new BoxGeometry(0.54, panelH, 0.07)
-    const trimGeo = new BoxGeometry(0.05, CAR.doorH - 0.2, 0.075)
-    const winGeo = new BoxGeometry(0.22, 0.5, 0.08)
-    winGeo.translate(0, 1.45 - panelH / 2 - 0.03, 0)
+    // 动车组感应玻璃门：门扇边框留出大面积纵向长圆角观察窗 + 不锈钢防撞踢板与竖拉手
+    const panelGeo = mergeBufferGeometries([
+      roundedBoxGeometry(0.11, panelH, 0.056, 0.014, 1).translate(-0.215, 0, 0), // 靠中缝立框
+      roundedBoxGeometry(0.13, panelH, 0.056, 0.014, 1).translate(0.205, 0, 0), // 靠墙侧立框
+      new BoxGeometry(0.32, 0.24, 0.056).translate(-0.005, panelH / 2 - 0.12, 0), // 上横框
+      new BoxGeometry(0.32, 0.48, 0.056).translate(-0.005, -panelH / 2 + 0.24, 0), // 下门板
+    ])
+    const trimGeo = mergeBufferGeometries([
+      new BoxGeometry(0.52, 0.09, 0.062).translate(0, -0.08, 0), // 金红腰带饰条
+      roundedBoxGeometry(0.024, 0.36, 0.082, 0.008, 1).translate(-0.19, 0.06, 0), // 感应门拉手装饰条
+    ])
+    const winGeo = new BoxGeometry(0.31, panelH - 0.7, 0.024)
+    winGeo.translate(-0.005, 0.12, 0)
     this.panelMesh = new InstancedMesh(panelGeo, panelMat, n * 2)
     this.panelMesh.instanceMatrix.setUsage(DynamicDrawUsage)
     const trims = new InstancedMesh(trimGeo, mats.livery, n * 2)
     trims.instanceMatrix.setUsage(DynamicDrawUsage)
     const wins = new InstancedMesh(winGeo, mats.glass, n * 2)
     wins.instanceMatrix.setUsage(DynamicDrawUsage)
-    const lampGeo = new BoxGeometry(0.3, 0.05, 0.06)
+    wins.renderOrder = 2
+    const lampGeo = roundedBoxGeometry(0.36, 0.042, 0.055, 0.012, 1)
     this.lampMesh = new InstancedMesh(lampGeo, new MeshBasicMaterial({ color: 0xff3030 }), n)
     this.lampMesh.instanceMatrix.setUsage(DynamicDrawUsage)
     for (const m of [this.panelMesh, trims, wins, this.lampMesh]) m.frustumCulled = false
@@ -131,12 +140,13 @@ export class DoorSystem {
         this.mTmp.compose(
           this.posTmp.set(s * (0.27 + openness * 0.52), (CAR.doorH - 0.06) / 2 + 0.03, d.z),
           this.quatTmp.identity(),
-          this.scaleOne,
+          this.scaleOne.set(-s, 1, 1),
         )
         this.panelMesh.setMatrixAt(i * 2 + side, this.mTmp)
         this.trims.setMatrixAt(i * 2 + side, this.mTmp)
         this.wins.setMatrixAt(i * 2 + side, this.mTmp)
       }
+      this.scaleOne.set(1, 1, 1)
       // 指示灯：红=关闭 绿=可通行
       const passable = d.machine.isPassable
       this.lampMesh.setColorAt(i, passable ? this.lampGreen : this.lampRed)

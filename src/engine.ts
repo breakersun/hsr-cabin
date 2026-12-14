@@ -28,8 +28,8 @@ export interface EngineStats {
   cam?: string
 }
 
-const IDLE_AFTER_MS = 5000
-const IDLE_FRAME_MS = 150 // 闲置时 ~6.7fps 降频渲染
+const IDLE_AFTER_MS = 45000 // 漫游无操作 45s 后温和降频省电（避免驻足欣赏窗外风景 5s 就变卡顿）
+const IDLE_FRAME_MS = 66 // 闲置省电态维持 ~15fps 平滑滚动，切后台则 100% 停帧
 const HIDDEN_SKIP = true
 
 export class Engine {
@@ -42,6 +42,8 @@ export class Engine {
   stats: EngineStats = { fps: 0, frameMs: 0, triangles: 0, calls: 0, dpr: 1, tier: 'mid', throttled: false }
   /** 演示模式：禁用闲置降频（常显滚动窗外景） */
   demoMode = false
+  /** 入座观景保持流畅：玩家坐在靠窗/座位上欣赏风景时不触发闲置降频 */
+  scenicHold = false
   private rafId = 0
   private running = false
   private lastT = 0
@@ -168,9 +170,9 @@ export class Engine {
     const sinceRender = now - this.lastRenderT
     // fps 上限
     if (capMs > 0 && sinceRender < capMs - 1.5) return
-    // 闲置降频（演示模式关闭该行为）
+    // 闲置降频（演示模式或入座观景时关闭该行为）
     const idleMs = now - this.lastActivity
-    const throttled = !this.demoMode && idleMs > IDLE_AFTER_MS
+    const throttled = !this.demoMode && !this.scenicHold && idleMs > IDLE_AFTER_MS
     if (throttled && sinceRender < IDLE_FRAME_MS) return
 
     const dt = Math.min(0.05, (now - this.lastT) / 1000)

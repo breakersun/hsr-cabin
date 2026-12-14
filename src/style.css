@@ -154,14 +154,17 @@ body {
   gap: 8px;
 }
 
-/* 菜单面板 */
+/* 菜单面板（支持横屏/小屏内部纵向滚动，按钮保持 >=48px 热区） */
 #menu {
   position: absolute;
   top: calc(env(safe-area-inset-top, 0px) + 66px);
   right: calc(env(safe-area-inset-right, 0px) + 10px);
-  width: min(84vw, 260px);
-  background: rgba(16, 20, 24, 0.88);
-  border: 1px solid rgba(201, 161, 90, 0.35);
+  width: min(88vw, 300px);
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 82px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgba(16, 20, 24, 0.9);
+  border: 1px solid rgba(201, 161, 90, 0.38);
   border-radius: 14px;
   padding: 10px;
   z-index: 30;
@@ -183,17 +186,18 @@ body {
   padding: 2px 4px 8px;
 }
 #menu .row .hud-btn {
-  flex: 1 1 40%;
+  flex: 1 1 30%;
   min-height: 48px;
   font-size: 13px;
   padding: 6px 8px;
 }
+.hud-btn.on,
 #menu .hud-btn.on {
   border-color: #c9a15a;
-  background: rgba(201, 161, 90, 0.3);
+  background: rgba(201, 161, 90, 0.32);
 }
 
-/* 底部提示条 + 目标标签 */
+/* 底部提示条 + 入座起身按钮 + 目标标签 */
 #bottom {
   left: 0;
   right: 0;
@@ -204,6 +208,19 @@ body {
   gap: 6px;
   pointer-events: none;
   padding: 0 12px;
+}
+.stand-pill {
+  pointer-events: auto;
+  border-color: #c9a15a;
+  background: rgba(22, 28, 36, 0.88);
+  color: #f5ebd6;
+  font-weight: 600;
+  padding: 0 18px;
+  border-radius: 24px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+.stand-pill.hidden {
+  display: none;
 }
 #target-label {
   max-width: 86vw;

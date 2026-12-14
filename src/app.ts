@@ -1,5 +1,5 @@
 /**
- * 装配层：把 引擎/车厢/座椅/内饰/门/窗外景/控制/交互/光照/HUD 装成应用。
+ * 装配层：把 引擎/PMREM环境光/车厢/人体工学座椅/全套内饰/感应门/24h多地貌窗外景/入座乘车/音效/HUD 装成应用。
  * 分帧生成场景（每帧一步，带进度条），失败时降级到错误页。
  */
 
@@ -10,15 +10,16 @@ import { collectSignals, detectTier, qualityForTier, type QualitySettings, type 
 import { CollisionWorld, makeAabb } from './physics/collision'
 import { DayNightController } from './interaction/dayNight'
 import { Picker } from './interaction/pick'
+import { Soundscape } from './interaction/soundscape'
 import { Player } from './controls/player'
 import { TouchControls } from './controls/touch'
-import { DesktopControls } from './controls/desktop'
-import { buildMaterials } from './world/materials'
+import { DesktopControls, safeRequestPointerLock } from './controls/desktop'
+import { buildCabinEnvironment, buildMaterials } from './world/materials'
 import { buildCabin, CAR } from './world/cabin'
-import { SeatRows } from './world/seats'
+import { SeatRows, type SeatRef } from './world/seats'
 import { Interior } from './world/interior'
 import { DoorSystem } from './world/doors'
-import { WindowWorld } from './world/windowWorld'
+import { BIOME_LABELS, WindowWorld } from './world/windowWorld'
 import { Hud, type JumpPoint } from './ui/hud'
 import { DebugPanel } from './ui/debugPanel'
 import { ErrorGuard } from './ui/errorGuard'
@@ -41,7 +42,7 @@ export async function bootApp(): Promise<void> {
   const touch = isTouchDevice()
 
   // ---- 画质档探测 ----
-  updateBoot(6, '设备探测')
+  updateBoot(6, '设备性能探测')
   await nextFrame()
   const signals = collectSignals()
   const tier = detectTier(signals)
@@ -59,35 +60,37 @@ export async function bootApp(): Promise<void> {
   const scene = engine.scene
   const camera = engine.camera
 
-  // ---- 材质 ----
-  updateBoot(16, '生成材质贴图')
+  // ---- PMREM 室内环境反射贴图 & PBR 多通道材质 ----
+  updateBoot(16, '烘焙车厢环境光与程序化材质')
   await nextFrame()
+  const cabinEnv = buildCabinEnvironment(engine.renderer)
+  scene.environment = cabinEnv.envMap
   const mats = buildMaterials(quality.textureScale)
 
-  // ---- 车厢 ----
-  updateBoot(32, '搭建车厢外壳')
+  // ---- 车厢与通过台 ----
+  updateBoot(30, '搭建流线车厢与圆角双层车窗')
   await nextFrame()
   const cabin = buildCabin(mats, quality.textureScale)
   scene.add(cabin.group)
   const world = new CollisionWorld()
   for (const c of cabin.colliders) world.addStatic(c)
 
-  // ---- 座椅 ----
-  updateBoot(50, '安装 3+2 座椅')
+  // ---- 12 排 3+2 人体工学座椅 ----
+  updateBoot(46, '安装 12 排人体工学 3+2 座椅')
   await nextFrame()
   const seats = new SeatRows(mats, quality.shadows)
   scene.add(seats.group)
   for (const c of seats.colliders) world.addStatic(c)
 
-  // ---- 内饰 ----
-  updateBoot(66, '安装内饰与开水机')
+  // ---- 客室内饰与端部服务设施区 ----
+  updateBoot(62, '布置行李架、电茶炉、盥洗台与随身微道具')
   await nextFrame()
   const interior = new Interior(mats, quality.shadows)
   scene.add(interior.group)
   for (const c of interior.colliders) world.addStatic(c)
 
   // ---- 通过台感应门 ----
-  updateBoot(76, '安装感应门')
+  updateBoot(74, '安装通过台感应玻璃门')
   await nextFrame()
   const doors = new DoorSystem(
     [
@@ -103,19 +106,19 @@ export async function bootApp(): Promise<void> {
     if (i >= 0) world.setDynamic(id, passable ? null : doors.collider(i))
   })
 
-  // ---- 窗外世界 ----
-  updateBoot(86, '生成窗外景观')
+  // ---- 24h 多地貌窗外世界 ----
+  updateBoot(86, '构建多地形地貌与窗外铁路景观')
   await nextFrame()
   const windowWorld = new WindowWorld(quality.textureScale, quality.sceneryLayers)
   scene.add(windowWorld.group)
 
-  // ---- 光照 ----
-  updateBoot(92, '点亮车厢')
+  // ---- 光照（半球天光 + 动态太阳斜射光 + 客室/服务区暖白补光）----
+  updateBoot(93, '校准 24h 动态光影')
   await nextFrame()
-  const hemi = new HemisphereLight(0xfff4e0, 0x71747c, 0.8) // 地面色模拟地毯/座椅反弹光照亮顶面
+  const hemi = new HemisphereLight(0xfff5e4, 0x6b707a, 0.85)
   scene.add(hemi)
-  const sun = new DirectionalLight(0xfff2dd, 1.0)
-  sun.position.set(26, 32, 6)
+  const sun = new DirectionalLight(0xfff2dd, 1.1)
+  sun.position.set(28, 26, 8)
   if (quality.shadows) {
     sun.castShadow = true
     sun.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize)
@@ -125,22 +128,22 @@ export async function bootApp(): Promise<void> {
     sc.top = 14
     sc.bottom = -14
     sc.near = 4
-    sc.far = 70
+    sc.far = 75
     sun.shadow.bias = -0.0006
   }
   scene.add(sun)
   scene.add(sun.target)
   const points = [
-    new PointLight(0xffd9a8, 0.4, 10, 1.6),
-    new PointLight(0xffd9a8, 0.4, 10, 1.6),
+    new PointLight(0xffddb0, 0.42, 11, 1.5),
+    new PointLight(0xffddb0, 0.42, 11, 1.5),
+    new PointLight(0xffe5c2, 0.36, 8, 1.5), // 服务区与盥洗台柔和补光
   ]
-  points[0]?.position.set(0, 2.1, 4.8)
-  points[1]?.position.set(0, 2.1, -3.6)
+  points[0]?.position.set(0.1, 2.12, 5.2)
+  points[1]?.position.set(0.1, 2.12, -0.6)
+  points[2]?.position.set(0.1, 2.12, -6.8)
   for (const p of points) scene.add(p)
 
-  // ---- 玩家与控制 ----
-  // 崩溃诊断加固（永不无声死亡）：主循环/渲染异常与 WebGL 上下文事件 →
-  // 可关闭横幅 + localStorage 留痕（hsr:lasterror），?debug=1 面板可见
+  // ---- 崩溃诊断加固 ----
   const guard = ErrorGuard.install()
   engine.onError = (err, where) => {
     const e = err instanceof Error ? err : { message: String(err), stack: undefined }
@@ -150,118 +153,206 @@ export async function bootApp(): Promise<void> {
     if (lost) guard.onContextLost()
     else guard.onContextRestored()
   }
-  // 会话心跳（真机「标签页直接消失」取证）：每 30s 落盘 heap/档位，
-  // 渲染进程暴毙后崩前轨迹留在 localStorage，下次 ?debug=1 可见
   guard.startHeartbeat(() => {
     const mem = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory
     return { heapMB: mem ? +(mem.usedJSHeapSize / 1048576).toFixed(1) : null, tier: engine.quality.tier }
   })
-  updateBoot(96, '连接控制')
+
+  // ---- 玩家、24h 时间控制器与程序化声景 ----
+  updateBoot(97, '连接乘车交互与控制系统')
   await nextFrame()
   const shell = makeAabb(0, 1.15, 0, CAR.halfW - 0.05, CAR.height / 2 + 0.6, CAR.halfL - 0.05)
   const player = new Player(shell)
-  // 相机姿态污染取证（真机反馈 #5「按键→标签页消失」）：NaN/Inf 被
-  // applyToCamera 拦截回退时落盘——真机再触发即留下「相机非有限」实锤
   player.onCorrupt = () => guard.report('camera', '相机姿态出现非有限值（NaN/Inf），已回退最近良好姿态')
+
   const dayNight = new DayNightController(0.8)
+  dayNight.autoCycle = true // 默认开启舒缓的 24h 时间连续演化
+  dayNight.setHour(15.6) // 从午后暖阳出发，约 30 秒即可迎来震撼的金色夕阳与晚霞！
+
+  const sound = new Soundscape()
+
+  const sitAtSeat = (s: SeatRef): string => {
+    const windowSide: -1 | 0 | 1 = s.col === 0 ? -1 : s.col === 4 ? 1 : 0
+    player.sitInSeat({
+      index: s.index,
+      label: s.label,
+      x: s.x,
+      z: s.z,
+      windowSide,
+    })
+    engine.scenicHold = true
+    engine.noteActivity()
+    return `已入座 ${s.label} · 可操控面前桌板、身旁窗帘与阅读灯`
+  }
 
   const hud = new Hud(touch, {
     onJump: (p: JumpPoint) => {
       player.teleport(p.x, p.z, p.yaw)
+      engine.scenicHold = false
       engine.noteActivity()
-      hud.toast(`已跳转：${p.name}`)
+      hud.toast(`已前往：${p.name}`)
+    },
+    onSitWindow: () => {
+      // 6 排 F 座（右侧黄金全景窗位，index = 5*5 + 4 = 29）
+      const fav = seats.seats[29] ?? seats.seats[0]
+      if (fav) hud.toast(sitAtSeat(fav))
+    },
+    onStandUp: () => {
+      if (player.standUp()) {
+        engine.scenicHold = false
+        engine.noteActivity()
+        hud.toast('已起身返回过道')
+      }
     },
     onToggleDayNight: () => {
       dayNight.toggle()
       engine.noteActivity()
       hud.toast(dayNight.mode === 'night' ? '切换到夜晚' : '切换到白天')
     },
+    onToggleAutoTime: () => {
+      dayNight.autoCycle = !dayNight.autoCycle
+      engine.noteActivity()
+      hud.toast(dayNight.autoCycle ? '24h 时间自动流逝：已开启' : '时间已锁定在当前时刻')
+    },
+    onTimePreset: (preset) => {
+      dayNight.setPreset(preset)
+      engine.noteActivity()
+      const names = { dawn: '清晨朝霞', day: '晴朗白昼', sunset: '金色夕阳', dusk: '蓝调暮色', night: '静谧夜晚' }
+      hud.toast(`天光已切换至：${names[preset]}`)
+    },
+    onBiome: (bm) => {
+      windowWorld.setBiome(bm)
+      engine.noteActivity()
+      hud.toast(bm === 'auto' ? '窗外地形：随旅程自动巡礼' : `窗外地形：${BIOME_LABELS[bm]}`)
+    },
+    onStationStop: () => {
+      if (windowWorld.journeyPhase !== 'cruising') {
+        hud.toast('列车当前正在进出站流程中')
+        return
+      }
+      if (windowWorld.tunnel.phase !== 'idle') {
+        hud.toast('穿山隧道中，出隧道后即将进站')
+        return
+      }
+      windowWorld.triggerStationStop()
+      engine.noteActivity()
+      hud.toast(`列车开始减速，即将停靠：${windowWorld.nextStation}站`)
+    },
+    onToggleSound: () => {
+      const on = sound.toggle()
+      engine.noteActivity()
+      hud.toast(on ? '车厢环境音效：已开启' : '车厢环境音效：已静音')
+    },
     onQuality: (q) => {
       qualityMode = q
       const t = q === 'auto' ? detectTier(collectSignals()) : q
       applyTier(t, false)
-      hud.toast(q === 'auto' ? `画质：自动（${t === 'low' ? '低' : t === 'mid' ? '中' : '高'}档）` : `画质：已锁定 ${q === 'low' ? '低' : q === 'mid' ? '中' : '高'}档`)
+      hud.toast(
+        q === 'auto'
+          ? `画质：自动（${t === 'low' ? '低' : t === 'mid' ? '中' : '高'}档）`
+          : `画质：已锁定 ${q === 'low' ? '低' : q === 'mid' ? '中' : '高'}档`,
+      )
     },
     onToggleFly: () => {
+      if (player.seated) player.standUp()
       player.freeFly = !player.freeFly
+      engine.scenicHold = false
       engine.noteActivity()
       hud.toast(player.freeFly ? '自由飞行：开（免碰撞，限车厢内）' : '自由飞行：关')
     },
     onToggleDemo: () => {
       engine.demoMode = !engine.demoMode
-      hud.toast(engine.demoMode ? '演示模式：常显渲染' : '演示模式：关（闲置降频）')
+      hud.toast(engine.demoMode ? '常亮演示：开（禁用闲置省电）' : '常亮演示：关')
     },
     onFullscreen: () => {
       if (document.fullscreenElement) void document.exitFullscreen()
       else void document.documentElement.requestFullscreen?.().catch(() => hud.toast('当前浏览器不支持全屏'))
     },
   })
-  hud.updateState({ night: false, fly: false, demo: false, quality: 'auto' })
 
   const picker = new Picker(camera, canvas)
 
-  // ---- 交互注册 ----
-  const seatBacks = seats.pickMeshes
-  picker.register(seatBacks.back, {
+  // ---- 交互注册（坐垫入座 + 靠背倾角 + 小桌板 + 遮阳帘 + 阅读灯 + 电茶炉 + 感应门）----
+  const seatMeshes = seats.pickMeshes
+  picker.register(seatMeshes.cushion, {
     label: (i) => {
       const s = seats.seats[i ?? 0]
-      return s ? `${s.label} 靠背（${Math.round(s.back.angleDeg)}°）` : '座椅靠背'
+      if (!s) return '二等座'
+      if (player.seated?.index === s.index) return `${s.label}（点击起身）`
+      return `${s.label}${s.isWindow ? ' · 靠窗观景座' : ''}（点击入座）`
+    },
+    onInteract: (i) => {
+      const s = seats.seats[i ?? 0]
+      if (!s) return
+      if (player.seated?.index === s.index) {
+        player.standUp()
+        engine.scenicHold = false
+        return '已起身返回过道'
+      }
+      return sitAtSeat(s)
+    },
+    setHighlight: (i, on) => seats.setHighlight(i ?? 0, 'cushion', on),
+  })
+  picker.register(seatMeshes.back, {
+    label: (i) => {
+      const s = seats.seats[i ?? 0]
+      return s ? `${s.label} 靠背（${Math.round(s.back.angleDeg)}° · 点击调节）` : '座椅靠背'
     },
     onInteract: (i) => {
       const s = seats.seats[i ?? 0]
       if (!s) return
       s.back.toggle()
-      return `${s.label} 靠背 ${s.back.state === 'reclining' ? '后仰' : '立起'}`
+      return `${s.label} 靠背 ${s.back.state === 'reclining' ? '后仰调节' : '恢复直立'}`
     },
     setHighlight: (i, on) => seats.setHighlight(i ?? 0, 'back', on),
   })
-  picker.register(seatBacks.tray, {
+  picker.register(seatMeshes.tray, {
     label: (i) => {
       const s = seats.seats[i ?? 0]
-      return s ? `${s.label} 小桌板` : '小桌板'
+      return s ? `${s.label} 背挂小桌板` : '小桌板'
     },
     onInteract: (i) => {
       const s = seats.seats[i ?? 0]
       if (!s) return
       s.tray.toggle()
-      return s.tray.state === 'deploying' ? `${s.label} 小桌板展开` : `${s.label} 小桌板收起`
+      return s.tray.state === 'deploying' ? `${s.label} 背挂小桌板已展开` : `${s.label} 背挂小桌板已收起`
     },
     setHighlight: (i, on) => seats.setHighlight(i ?? 0, 'tray', on),
   })
   picker.register(interior.curtainMeshRef, {
     label: (i) => {
       const c = interior.curtains[i ?? 0]
-      return c ? `${c.side === -1 ? '左侧' : '右侧'}车窗窗帘` : '窗帘'
+      return c ? `${c.side === -1 ? '左舷' : '右舷'}车窗遮阳帘` : '遮阳帘'
     },
     onInteract: (i) => {
       const c = interior.curtains[i ?? 0]
       if (!c) return
       interior.toggleCurtain(c.index)
-      return c.machine.state === 'lowering' ? '窗帘拉下' : '窗帘升起'
+      return c.machine.state === 'lowering' ? '遮阳帘拉下' : '遮阳帘升起'
     },
   })
   picker.register(interior.lampDiscMeshRef, {
     label: (i) => {
       const l = interior.lamps[i ?? 0]
-      return l ? `阅读灯（${l.side === -1 ? '左' : '右'}侧）` : '阅读灯'
+      return l ? `个人阅读射灯（${l.side === -1 ? '左' : '右'}侧）` : '阅读灯'
     },
     onInteract: (i) => {
       interior.toggleLamp(i ?? 0)
       const l = interior.lamps[i ?? 0]
-      return l?.on ? '阅读灯开启' : '阅读灯关闭'
+      return l?.on ? '阅读射灯已开启' : '阅读射灯已关闭'
     },
   })
   picker.register(interior.boilerMeshRef, {
-    label: () => '开水机（点击接热水）',
+    label: () => '98℃ 电茶炉（点击取杯接开水）',
     onInteract: () => interior.boilerPress(),
   })
   picker.register(doors.panelMeshRef, {
-    label: () => '通过台感应门',
+    label: () => '通过台自动感应门',
     onInteract: (i) => {
       const d = doors.doorByInstance(i ?? 0)
       if (!d) return
       d.machine.toggle()
-      return d.machine.state === 'opening' ? '感应门：手动开启' : '感应门：关闭'
+      return d.machine.state === 'opening' ? '感应门：开启' : '感应门：关闭'
     },
   })
 
@@ -288,23 +379,46 @@ export async function bootApp(): Promise<void> {
     },
     onActivity: () => engine.noteActivity(),
   })
-  void touchControls // 监听器在构造时注册；此引用仅为保留实例
+  void touchControls
 
   const toggleFly = (): void => {
+    if (player.seated) player.standUp()
     player.freeFly = !player.freeFly
+    engine.scenicHold = false
     hud.toast(player.freeFly ? '自由飞行：开' : '自由飞行：关')
   }
+  let cursorPos: { x: number; y: number } | null = null
   const desktopControls = new DesktopControls(canvas, {
     onLook: (dx, dy) => {
       player.look(-dx * lookSens, -dy * lookSens)
       engine.noteActivity()
     },
     onInteract: () => {
-      const r = picker.interactCenter()
+      const r =
+        desktopControls.pointerLockBlocked && cursorPos
+          ? picker.interactAt(cursorPos.x, cursorPos.y, false)
+          : picker.interactCenter()
       if (r) {
         hud.showTarget(r.label)
         if (r.toast) hud.toast(r.toast)
       }
+    },
+    onInteractAt: (x, y) => {
+      cursorPos = { x, y }
+      const r = picker.interactAt(x, y, false)
+      engine.noteActivity()
+      if (r) {
+        hud.showTarget(r.label)
+        if (r.toast) hud.toast(r.toast)
+      }
+    },
+    onCursorMove: (x, y) => {
+      cursorPos = { x, y }
+    },
+    onPointerLockBlocked: () => {
+      picker.setHoverEnabled(!touch)
+      resumeTip.classList.remove('show')
+      hud.toast('预览沙盒模式：按住鼠标拖拽转视角 · 直接点击座椅/物件交互', 3200)
     },
     onToggleFly: toggleFly,
     onToggleDayNight: () => {
@@ -312,18 +426,13 @@ export async function bootApp(): Promise<void> {
       hud.toast(dayNight.mode === 'night' ? '切换到夜晚' : '切换到白天')
     },
     onMenu: () => {
-      // 菜单是明确的交互出口：解锁归因随之失效（评审 MINOR：菜单路径不复位会滞留）
       desktopControls.unlockCause = null
       hud.toggleMenu()
     },
     onActivity: () => engine.noteActivity(),
   })
-  // IME 吞键取证（真机反馈 #5「按键不响应」）：headless 实测 IME 组合事件
-  // （e.key='Process'/kc229）下移动输入恒为 0——真机若走此形态，这里一次性
-  // 落盘即坐实；不走则排除 IME 假设，二选一，下次 ?debug=1 见分晓
   desktopControls.onImeKey = () => guard.report('ime', '检测到输入法组合键（kc229）：组合期间移动键不可用')
-  // 桌面准星 + 指针锁定释放提示（真机反馈「自动退出」形态之一：失焦/策略
-  // 释放锁定后光标回来、画面看似停住——给出明确的「点击继续」出口）
+
   const crosshair = document.createElement('div')
   crosshair.id = 'crosshair'
   crosshair.className = 'hud'
@@ -332,22 +441,23 @@ export async function bootApp(): Promise<void> {
   const resumeTip = document.createElement('div')
   resumeTip.id = 'resume-tip'
   resumeTip.className = 'hud'
-  resumeTip.textContent = '已暂停 · 点击继续探索'
+  resumeTip.textContent = '已暂停 · 点击继续乘车探索'
   resumeTip.addEventListener('click', () => {
     resumeTip.classList.remove('show')
-    void canvas.requestPointerLock?.()
+    safeRequestPointerLock(canvas, () => {
+      desktopControls.pointerLockBlocked = true
+      picker.setHoverEnabled(!touch)
+    })
     engine.noteActivity()
   })
   document.getElementById('app')?.append(resumeTip)
   document.addEventListener('pointerlockchange', () => {
     const locked = document.pointerLockElement === canvas
     crosshair.style.display = locked ? 'block' : 'none'
-    picker.setHoverEnabled(locked)
-    // 菜单打开时菜单本身就是明确的交互出口，不再叠提示
-    const showResume = !locked && !touch && desktopControls.active && !hud.menuOpen
+    picker.setHoverEnabled(locked || (!touch && desktopControls.pointerLockBlocked))
+    const showResume =
+      !locked && !touch && !desktopControls.pointerLockBlocked && desktopControls.active && !hud.menuOpen
     resumeTip.classList.toggle('show', showResume)
-    // 真机反馈 #4：良性失焦（切窗/截图热键）解锁只留「点击继续」覆盖层；
-    // 页面可见且聚焦下自发释放才是真异常——可能是「标签页消失」的前驱事件，报警+落盘
     if (showResume && desktopControls.unlockCause === 'unexpected') {
       desktopControls.unlockCause = null
       guard.report('pointerlock', '指针锁定被意外释放（页面可见且聚焦，非失焦非 ESC）')
@@ -356,15 +466,10 @@ export async function bootApp(): Promise<void> {
 
   // ---- 自适应降档 ----
   const TIER_ORDER: Tier[] = ['high', 'mid', 'low']
-  /** 切换画质档。keepCurrentDpr=true（自适应降档路径）时 dpr 只降不升，
-   *  避免整档切换回抬、抵消 governor 已下调的 dpr；手动选档重置。 */
   const applyTier = (t: Tier, notify: boolean, keepCurrentDpr = false): void => {
     quality = qualityForTier(t)
     engine.applyQuality(quality, { keepCurrentDpr })
     windowWorld.setLayers(quality.sceneryLayers)
-    // 阴影随档位生效：更新 mapSize 并释放旧 shadow map——任何切档组合都不泄漏
-    // （three 只有在旧 map 被 dispose+置 null 后才会按新 mapSize 重新分配；
-    //   降到无阴影档时同样要释放，否则旧贴图常驻显存）
     if (quality.shadows && quality.shadowMapSize > 0) {
       if (
         sun.shadow.mapSize.x !== quality.shadowMapSize ||
@@ -380,7 +485,7 @@ export async function bootApp(): Promise<void> {
       sun.shadow.map.dispose()
       sun.shadow.map = null
     }
-    if (notify) hud.toast(`性能保护：已降至${t === 'low' ? '低' : '中'}档画质`)
+    if (notify) hud.toast(`性能保护：已自动调至${t === 'low' ? '低' : '中'}档流畅画质`)
   }
   const governor = new AdaptiveGovernor(
     {
@@ -404,8 +509,15 @@ export async function bootApp(): Promise<void> {
   const debugEnabled = new URLSearchParams(location.search).get('debug') === '1'
   const debugPanel = new DebugPanel(() => engine.stats, debugEnabled)
   if (debugEnabled) {
-    // 诊断句柄（仅 ?debug=1）：真机控制台 / 浸泡脚本直读引擎内部状态
-    ;(window as unknown as { __hsr?: unknown }).__hsr = { engine, player, world, dayNight, governor }
+    ;(window as unknown as { __hsr?: unknown }).__hsr = {
+      engine,
+      player,
+      world,
+      dayNight,
+      windowWorld,
+      governor,
+      seats,
+    }
   }
 
   // ---- 主循环 ----
@@ -415,13 +527,11 @@ export async function bootApp(): Promise<void> {
   let hoverTimer = 0
   const camDirTmp = new Vector3()
 
-  // 出生姿态自检（真机反馈「出生即上下颠倒」的防线）：视线必须水平朝车头、
-  // up 必须朝上；若被环境/异常污染则强制纠正并留 console 痕迹，配合
-  // ?debug=1 的相机读出（up/dir/pitch）可在真机上直接定位问题层。
+  // 出生姿态自检
   player.applyToCamera(camera)
   const spawnDir = camera.getWorldDirection(camDirTmp)
   if (Math.abs(spawnDir.y) > 0.02 || camera.up.y < 0.99) {
-    // eslint-disable-next-line no-console -- 异常路径必须留痕（真机诊断依据）
+    // eslint-disable-next-line no-console -- 异常路径必须留痕
     console.error('[hsr-cabin] 出生姿态异常，已强制纠正', {
       dirY: spawnDir.y,
       upY: camera.up.y,
@@ -434,7 +544,6 @@ export async function bootApp(): Promise<void> {
   }
 
   const frame = (dt: number): boolean => {
-    // 输入 → 移动
     let forward = joyVec.y
     let strafe = joyVec.x
     let run = false
@@ -446,10 +555,14 @@ export async function bootApp(): Promise<void> {
       run = di.run
       lift = di.lift
     }
-    if (touchActive && (joyVec.x !== 0 || joyVec.y !== 0)) run = joyVec.y > 0.92 // 摇杆推满 = 跑
+    if (touchActive && (joyVec.x !== 0 || joyVec.y !== 0)) run = joyVec.y > 0.92
     player.move({ forward, strafe, run, lift }, dt, world)
+    engine.scenicHold = player.seated !== null
 
-    // 门传感器（感应区 1.5m，门框防夹 0.75m）
+    const ownSeat = player.seated ? seats.seats[player.seated.index] : undefined
+    const seatTrans = player.updateSeatTransition(dt, ownSeat ? ownSeat.back.progress : 0)
+
+    // 感应门探测
     let doorAnim = false
     doors.doors.forEach((d, i) => {
       const dist = Math.hypot(player.x, player.z - d.z)
@@ -464,36 +577,83 @@ export async function bootApp(): Promise<void> {
     const ch = dayNight.sample()
     windowWorld.update(dt, ch)
 
-    // 光照/材质随昼夜 & 隧道（通道值→物理强度带应用侧倍率）
+    // ---- 24h 动态太阳角度、色温、PMREM 环境反射与隧道遮光联动 ----
     const T = windowWorld.tunnel.amount
-    const curtainFactor = 1 + (interior.curtainOpenRatio() - 1) * 0.08
-    hemi.intensity = ch.ambient * 2.3 * curtainFactor * (1 - T * 0.35)
-    sun.intensity = ch.sun * 1.45 * (1 - T)
-    sun.castShadow = quality.shadows && sun.intensity > 0.05
-    for (const p of points) p.intensity = ch.cabinPoint * 2.6 * (1 + T * 0.1)
-    cabin.stripsMat.emissiveIntensity = ch.strips * 1.7
-    cabin.screenMat.emissiveIntensity = ch.screen * 1.25
-    cabin.glassMat.opacity = 0.16 + ch.glassReflect * 0.3
-    // 信息屏滚动
-    const scr = cabin.screenMat.map
-    if (scr) scr.offset.x = (performance.now() * 0.000018) % 1
+    const curtainFactor = 1 + (interior.curtainOpenRatio() - 1) * 0.12
+    hemi.intensity = ch.ambient * 2.15 * curtainFactor * (1 - T * 0.38)
+    hemi.color.setRGB(
+      0.88 + ch.skyHorizon[0] * 0.14,
+      0.86 + ch.skyHorizon[1] * 0.14,
+      0.84 + ch.skyHorizon[2] * 0.16,
+    )
 
-    // 相机 + 车体晃动（隧道中加强）；晃动 roll 并入姿态欧拉写入
-    const swayAmp = quality.sway * (1 + T * 2.4)
-    if (swayAmp > 0) swayT += dt
-    player.applyToCamera(camera, swayAmp > 0 ? Math.sin(swayT * 1.7) * 0.0045 * swayAmp : 0)
-    if (swayAmp > 0) {
-      camera.position.y += Math.sin(swayT * 2.2) * 0.006 * swayAmp
-      camera.position.x += Math.sin(swayT * 1.31) * 0.004 * swayAmp
+    const elev = Math.max(0.05, ch.sunElevation)
+    const sunR = 38
+    sun.position.set(
+      Math.cos(elev) * Math.cos(ch.sunAzimuth) * sunR,
+      Math.sin(elev) * sunR + 2,
+      Math.cos(elev) * Math.sin(ch.sunAzimuth) * sunR,
+    )
+    sun.color.setRGB(ch.sunColor[0], ch.sunColor[1], ch.sunColor[2])
+    sun.intensity = ch.sun * 1.55 * curtainFactor * (1 - T)
+    sun.castShadow = quality.shadows && sun.intensity > 0.05
+
+    scene.environmentIntensity = ch.envIntensity * (1 - T * 0.35)
+    for (const p of points) p.intensity = ch.cabinPoint * 2.4 * (1 + T * 0.18)
+    cabin.stripsMat.emissiveIntensity = ch.strips * 1.65 * (1 + T * 0.12)
+    cabin.screenMat.emissiveIntensity = ch.screen * 1.15
+    cabin.glassMat.opacity = 0.09 + ch.glassReflect * 0.28
+
+    // ---- 车内双端 LED 点阵屏实时遥测与平滑滚动 ----
+    const stationStatus =
+      windowWorld.journeyPhase === 'stopped'
+        ? `已停靠：${windowWorld.currentStation}站`
+        : windowWorld.journeyPhase === 'approaching'
+          ? `即将到站：${windowWorld.nextStation}`
+          : `下一站：${windowWorld.nextStation}`
+    cabin.updateScreen({
+      speedKmh: windowWorld.speedKmh,
+      clockText: dayNight.clockText,
+      stationText: stationStatus,
+      biomeText: windowWorld.biomeLabel,
+    })
+    const scr = cabin.screenMat.map
+    if (scr) scr.offset.x = (performance.now() * 0.000022) % 1
+
+    // ---- 真实列车多谐波物理悬浮动态（随车速 0..350km/h 耦合 + 隧道湍流 + 700km/h 会车气动横摇）----
+    const speedNorm = Math.max(0, Math.min(1, windowWorld.speedKmh / 350))
+    const swayAmp = quality.sway * speedNorm * (1 + T * 1.9 + windowWorld.passingTrainPulse * 2.2)
+    if (swayAmp > 0.001) swayT += dt * (0.65 + speedNorm * 0.55)
+    const roll =
+      swayAmp > 0.001
+        ? (Math.sin(swayT * 1.45) * 0.0032 +
+            Math.sin(swayT * 4.1) * 0.0009 +
+            Math.sin(swayT * 11.3) * 0.0004 * windowWorld.passingTrainPulse) *
+          swayAmp
+        : 0
+    player.applyToCamera(camera, roll)
+    if (swayAmp > 0.001) {
+      camera.position.y += (Math.sin(swayT * 2.15) * 0.0042 + Math.sin(swayT * 6.8) * 0.0011) * swayAmp
+      camera.position.x += (Math.sin(swayT * 1.18) * 0.0034 + windowWorld.passingTrainPulse * Math.sin(swayT * 14) * 0.0022) * swayAmp
     }
 
-    // 桌面悬停提示（节流）
+    // ---- WebAudio 合成声景同步 ----
+    sound.update(
+      windowWorld.speedKmh,
+      T,
+      windowWorld.passingTrainPulse,
+      windowWorld.stationChimePulse,
+    )
+
+    // ---- 桌面悬停提示（节流：支持 Pointer Lock 中心准星与沙盒光标坐标双模式）----
     hoverTimer += dt
     if (hoverTimer > 0.12) {
       hoverTimer = 0
-      const label = picker.hover()
+      const label =
+        desktopControls.pointerLockBlocked && cursorPos
+          ? picker.hoverAt(cursorPos.x, cursorPos.y)
+          : picker.hover()
       if (label) hud.showTarget(label)
-      // 调试面板相机读数（与悬停同节流，避免每帧字符串分配）
       if (debugEnabled) {
         const dir = camera.getWorldDirection(camDirTmp)
         engine.stats.cam =
@@ -507,26 +667,46 @@ export async function bootApp(): Promise<void> {
     governor.onFrame(dt * 1000)
     hud.updateState({
       night: dayNight.isNight,
+      autoTime: dayNight.autoCycle,
       fly: player.freeFly,
       demo: engine.demoMode,
+      sound: sound.enabled,
       quality: qualityMode,
+      biomeMode: windowWorld.biomeMode,
+      seatedLabel: player.seated?.label ?? null,
+      speedKmh: windowWorld.speedKmh,
+      clockText: dayNight.clockText,
+      periodLabel: dayNight.periodLabel,
+      biomeLabel: windowWorld.biomeLabel,
+      stationLabel: stationStatus,
     })
 
     return (
       player.moved ||
+      seatTrans ||
       doorAnim ||
       seatsAnim ||
       interiorAnim ||
       dayNight.isAnimating ||
+      windowWorld.journeyPhase !== 'cruising' ||
+      windowWorld.passingTrainPulse > 0.01 ||
       windowWorld.tunnel.phase === 'entering' ||
       windowWorld.tunnel.phase === 'exiting'
     )
   }
 
-  engine.start(frame, () => engine.noteActivity())
+  engine.start(frame, (visible) => {
+    sound.onVisibilityChange(visible)
+    if (visible) engine.noteActivity()
+  })
   document.getElementById('boot')?.classList.add('done')
   window.setTimeout(() => document.getElementById('boot')?.remove(), 600)
-  hud.toast(touch ? '欢迎登车 · 左下摇杆开始探索' : '欢迎登车 · 点击画面锁定鼠标开始', 3000)
+  hud.toast(
+    touch
+      ? '欢迎登乘 G102 次 · 点击任意靠窗座椅即可入座赏景'
+      : '欢迎登乘 G102 次 · 点击画面锁定鼠标，点击任意座椅即可入座赏景',
+    3400,
+  )
 }
 
 function showGlError(err: unknown): void {

@@ -58,14 +58,14 @@ describe('AdaptiveGovernor 自适应降档', () => {
     // 中档预算 33.3ms ×1.3 ≈ 43.3ms，喂 50ms 帧耗时
     feed(g, 50, 4.2)
     expect(host.dprSteps).toBe(1)
-    expect(host.dpr).toBeCloseTo(2 - 0.25, 5)
+    expect(host.dpr).toBeCloseTo(1.5 - 0.25, 5)
   })
 
   it('dpr 到 1.0 后继续掉帧 → 降整档', () => {
     const host = makeHost('mid')
     const g = new AdaptiveGovernor(host, () => true)
-    for (let round = 0; round < 5; round++) feed(g, 50, 4.3)
-    expect(host.dprSteps).toBe(4) // 2 → 1.75 → 1.5 → 1.25 → 1.0
+    for (let round = 0; round < 3; round++) feed(g, 50, 4.3)
+    expect(host.dprSteps).toBe(2) // 1.5 → 1.25 → 1.0
     expect(host.tierSteps).toBe(1)
     expect(host.tier).toBe('low')
   })
