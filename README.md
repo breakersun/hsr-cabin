@@ -4,7 +4,8 @@
 
 - 技术栈：Three.js + Vite + TypeScript（全部程序化几何，无外部 3D 资产）
 - 产品规格：[docs/hsr-cabin-prd.md](docs/hsr-cabin-prd.md)
-- 阶段：🚧 Phase 1 MVP 开发中（二等座车厢全功能）
+- 演进与改进计划：[docs/roadmap-upgrade-plan.md](docs/roadmap-upgrade-plan.md)
+- 阶段：✅ 二等座车厢精细化与 24h 多地貌窗外世界已上线；下一阶段推进无痛地貌过渡、天气雨窗、PWA 与多车厢编组连通
 
 ## 规划车型编组
 
