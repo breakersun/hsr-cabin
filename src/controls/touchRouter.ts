@@ -21,8 +21,20 @@ export interface TouchZoneGeometry {
 
 export type TouchRole = 'move' | 'look'
 
-/** 激活区：左 45% 宽 × 下 50% 高 → 移动摇杆；边界（x=45%w / y=50%h）归移动区。 */
-export function classifyTouch(x: number, y: number, g: TouchZoneGeometry): TouchRole {
+/** 点是否位于左下角静止可视摇杆圆盘热区内（含 14px 容差：left <= safeLeft+148, bottom <= safeBottom+148）。 */
+export function isInsideRestingJoy(x: number, y: number, g: TouchZoneGeometry): boolean {
+  return x <= g.safeLeft + 148 && y >= g.height - g.safeBottom - 148
+}
+
+/**
+ * 激活区判定：
+ * - 站立漫游（seated=false）：左 45% 宽 × 下 50% 高 → 动态移动摇杆；边界归移动区。
+ * - 入座乘车（seated=true）：仅按住左下可视摇杆盘（148×148）才触发推杆起身，其余全屏 88%+ 区域均为单指自由环顾视角 + 直接点击交互！
+ */
+export function classifyTouch(x: number, y: number, g: TouchZoneGeometry, seated = false): TouchRole {
+  if (seated) {
+    return isInsideRestingJoy(x, y, g) ? 'move' : 'look'
+  }
   return x <= g.width * 0.45 && y >= g.height * 0.5 ? 'move' : 'look'
 }
 
@@ -47,10 +59,10 @@ export class TouchRouter {
   private lookId: number | null = null
 
   /** 分派触点。已分派触点幂等返回原角色；两槽皆满返回 null（调用方忽略该触点）。 */
-  route(id: number, x: number, y: number, g: TouchZoneGeometry): TouchRole | null {
+  route(id: number, x: number, y: number, g: TouchZoneGeometry, seated = false): TouchRole | null {
     const known = this.roles.get(id)
     if (known !== undefined) return known
-    const want = classifyTouch(x, y, g)
+    const want = classifyTouch(x, y, g, seated)
     let role: TouchRole
     if (want === 'move' && this.moveId === null) role = 'move'
     else if (this.lookId === null) role = 'look' // move 槽被占时左区触点降级为 look

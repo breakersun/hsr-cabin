@@ -23,6 +23,8 @@ export interface HudCallbacks {
   onJump(p: JumpPoint): void
   onSitWindow(): void
   onStandUp(): void
+  onToggleSeatView(): void
+  onSeatFeature(): void
   onToggleDayNight(): void
   onToggleAutoTime(): void
   onTimePreset(p: TimePreset): void
@@ -47,6 +49,7 @@ export interface HudState {
   weatherMode: WeatherMode
   biomeMode: BiomeId | 'auto'
   seatedLabel: string | null
+  seatFeatureLabel: string | null
   speedKmh: number
   clockText: string
   periodLabel: string
@@ -81,7 +84,11 @@ export class Hud {
   private badgeLine2: HTMLElement
   private menuEl: HTMLElement
   private targetLabel: HTMLElement
+  private seatDock: HTMLElement
+  private seatStatusEl: HTMLElement
   private standBtn: HTMLElement
+  private seatViewBtn: HTMLElement
+  private seatFeatBtn: HTMLElement
   private hintEl: HTMLElement
   private soundQuickBtn: HTMLElement
   private autoTimeBtn: HTMLElement
@@ -243,12 +250,25 @@ export class Hud {
     flyRow.append(this.soundMenuBtn, this.flyBtn, this.demoBtn, fsBtn)
     this.root.append(this.menuEl)
 
-    // 底部：入座态「起身」按钮 + 目标提示 + 键位说明
+    // 入座态专属乘车操控坞（一键起身走动 + 看窗外/看车厢视角切换 + 面前桌板/三档躺姿快捷控制）
+    this.seatDock = el('div', 'hud hidden', '')
+    this.seatDock.id = 'seat-dock'
+    this.seatDock.addEventListener('pointerdown', (e) => e.stopPropagation())
+    this.seatStatusEl = el('div', 'seat-status', '已入座')
+    const seatActions = el('div', 'seat-actions', '')
+    this.standBtn = el('button', 'hud-btn primary stand-pill', '起身走动')
+    this.standBtn.addEventListener('click', () => this.cb.onStandUp())
+    this.seatViewBtn = el('button', 'hud-btn', '看窗外')
+    this.seatViewBtn.addEventListener('click', () => this.cb.onToggleSeatView())
+    this.seatFeatBtn = el('button', 'hud-btn', '小桌板')
+    this.seatFeatBtn.addEventListener('click', () => this.cb.onSeatFeature())
+    seatActions.append(this.standBtn, this.seatViewBtn, this.seatFeatBtn)
+    this.seatDock.append(this.seatStatusEl, seatActions)
+    this.root.append(this.seatDock)
+
+    // 底部：目标提示 + 键位说明
     const bottom = el('div', 'hud', '')
     bottom.id = 'bottom'
-    this.standBtn = el('button', 'hud-btn stand-pill hidden', '起身返回过道')
-    this.standBtn.addEventListener('pointerdown', (e) => e.stopPropagation())
-    this.standBtn.addEventListener('click', () => this.cb.onStandUp())
     this.targetLabel = el('div', '', '')
     this.targetLabel.id = 'target-label'
     this.hintEl = el('div', '', '')
@@ -259,7 +279,7 @@ export class Hud {
       this.hintEl.style.display = 'none'
     })
     this.hintEl.append(x)
-    bottom.append(this.standBtn, this.targetLabel, this.hintEl)
+    bottom.append(this.targetLabel, this.hintEl)
     this.root.append(bottom)
 
     // toast 容器
@@ -272,19 +292,12 @@ export class Hud {
     if (this.isTouch) {
       const tip = el('div', 'hud', '')
       tip.id = 'portrait-tip'
-      tip.append(el('span', '', '横屏体验更佳'))
+      tip.append(el('span', '', '竖屏/横屏均可畅游'))
       const tx = el('span', 'x', '×')
       tx.addEventListener('click', () => (tip.style.display = 'none'))
       tip.append(tx)
       this.root.append(tip)
-      const update = (): void => {
-        const portrait = window.innerHeight > window.innerWidth
-        tip.style.display = portrait ? 'flex' : 'none'
-      }
-      update()
-      window.setTimeout(() => (tip.style.display = 'none'), 6000)
-      window.addEventListener('orientationchange', update)
-      window.addEventListener('resize', update)
+      window.setTimeout(() => (tip.style.display = 'none'), 2800)
     }
 
     // 右下角快捷按钮（移动端）
@@ -294,7 +307,7 @@ export class Hud {
       const sitQuick = el('button', 'hud-btn', '座')
       sitQuick.setAttribute('aria-label', '靠窗入座或起身')
       sitQuick.addEventListener('click', () => {
-        if (!this.standBtn.classList.contains('hidden')) this.cb.onStandUp()
+        if (!this.seatDock.classList.contains('hidden')) this.cb.onStandUp()
         else this.cb.onSitWindow()
       })
       const night = el('button', 'hud-btn', '◐')
@@ -318,7 +331,7 @@ export class Hud {
 
   private setHintText(): void {
     const txt = this.isTouch
-      ? '摇杆穿行全列 · 右侧滑视角 · 点击座椅/行李架/旋转脚踏/卫生间/咖啡机交互'
+      ? '左下摇杆行走 · 滑屏转视角 · 点座椅/茶炉/咖啡/卫生间交互'
       : 'WASD 穿行全列 · 点击/E 交互(入座/转椅/行李/茶炉/咖啡/卫生间) · N 昼夜 · F 飞行'
     this.hintEl.prepend(document.createTextNode(txt + '  '))
   }
@@ -351,7 +364,7 @@ export class Hud {
     const progPct = Math.round(s.routeProgress * 100)
     const key =
       `${s.carLabel}|${spd}|${s.clockText}|${s.periodLabel}|${s.biomeLabel}|${s.stationLabel}|` +
-      `${s.seatedLabel ?? ''}|${s.night}|${s.autoTime}|${s.fly}|${s.demo}|${s.sound}|` +
+      `${s.seatedLabel ?? ''}|${s.seatFeatureLabel ?? ''}|${s.night}|${s.autoTime}|${s.fly}|${s.demo}|${s.sound}|` +
       `${s.quality}|${s.weatherMode}|${s.biomeMode}|${progPct}|${s.routeLegIndex}`
     if (key === this.lastKey) return
     this.lastKey = key
@@ -359,11 +372,16 @@ export class Hud {
     this.badgeLine1.textContent = `${s.carLabel} · ${spd} km/h · ${s.clockText} ${s.periodLabel}`
     this.badgeLine2.textContent = `窗外：${s.biomeLabel} · ${WEATHER_LABELS[s.weatherMode]} · ${s.stationLabel}`
 
+    const isSeated = Boolean(s.seatedLabel)
+    this.root.classList.toggle('is-seated', isSeated)
     if (s.seatedLabel) {
-      this.standBtn.textContent = `已入座 ${s.seatedLabel} · 点击起身`
-      this.standBtn.classList.remove('hidden')
+      this.seatStatusEl.textContent = this.isTouch
+        ? `已入座 ${s.seatedLabel} · 单指滑屏自由环顾`
+        : `已入座 ${s.seatedLabel}`
+      this.seatFeatBtn.textContent = s.seatFeatureLabel ?? '小桌板'
+      this.seatDock.classList.remove('hidden')
     } else {
-      this.standBtn.classList.add('hidden')
+      this.seatDock.classList.add('hidden')
     }
 
     this.routeFillEl.style.width = `${progPct}%`

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BoxGeometry, Group, Mesh, MeshBasicMaterial, PerspectiveCamera } from 'three'
-import { DesktopControls } from '../src/controls/desktop'
+import { canUsePointerLock, DesktopControls, safeRequestPointerLock } from '../src/controls/desktop'
 import { Player } from '../src/controls/player'
 import { TouchControls } from '../src/controls/touch'
 import { computePortraitAwareFov } from '../src/engine'
@@ -318,8 +318,8 @@ describe('移动端竖屏 04车商务座入座/交互/起身/行走全链路回�
 
   it('Picker 忽略被分块裁剪隐藏（ancestor.visible=false）的网格，且竖屏自适应放宽纵向 FOV', () => {
     const cam = new PerspectiveCamera(computePortraitAwareFov(390 / 844), 390 / 844, 0.05, 100)
-    expect(cam.fov).toBeGreaterThan(78)
-    expect(cam.fov).toBeLessThanOrEqual(84)
+    expect(cam.fov).toBeGreaterThan(80)
+    expect(cam.fov).toBeLessThanOrEqual(88)
     expect(computePortraitAwareFov(1280 / 800)).toBe(70)
 
     cam.position.set(0, 1.5, 0)
@@ -368,5 +368,150 @@ describe('移动端竖屏 04车商务座入座/交互/起身/行走全链路回�
     const res = picker.interactAt(195, 422, true)
     expect(res?.label).toBe('当前可见商务座')
     expect(hitLog).toEqual(['visible'])
+  })
+
+  it('根治安卓 Edge/Chrome 锁死页面：移动端 UA、粗指针、无悬停（含手机桌面版网站模式）一律严禁调用 requestPointerLock', () => {
+    // 1) 纯函数覆盖各类移动端与桌面端环境信号
+    expect(
+      canUsePointerLock({
+        ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36 EdgA/131.0.0.0',
+        coarse: true,
+        noHover: true,
+        touchPoints: 5,
+        hasFineHover: false,
+      }),
+    ).toBe(false)
+    // 安卓开启「桌面版网站」（UA 伪装为 Linux x86_64，但主指针仍是 coarse / hover:none）
+    expect(
+      canUsePointerLock({
+        ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        coarse: true,
+        noHover: true,
+        touchPoints: 5,
+        hasFineHover: false,
+      }),
+    ).toBe(false)
+    // 真正的桌面端浏览器允许 Pointer Lock
+    expect(
+      canUsePointerLock({
+        ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        coarse: false,
+        noHover: false,
+        touchPoints: 0,
+        hasFineHover: true,
+      }),
+    ).toBe(true)
+
+    // 2) 安卓真机环境桩下 safeRequestPointerLock 绝不调用原生 requestPointerLock（杜绝弹出 "To show your cursor, switch apps..."）
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36 EdgA/131.0',
+      maxTouchPoints: 5,
+    })
+    const requestPointerLock = vi.fn(() => Promise.resolve())
+    let blockedCalled = false
+    safeRequestPointerLock({ requestPointerLock } as unknown as HTMLElement, () => {
+      blockedCalled = true
+    })
+    expect(requestPointerLock).not.toHaveBeenCalled()
+    expect(blockedCalled).toBe(true)
+
+    // 3) enableMouse=false（触屏设备模式）不向 canvas 注册任何 click/mousedown 监听；且收到触摸时主动释放任何残留 pointerLock
+    const winListeners = new Map<string, ((e: unknown) => void)[]>()
+    const canvasTypes: string[] = []
+    const exitPointerLock = vi.fn()
+    vi.stubGlobal('window', {
+      addEventListener: (t: string, fn: (e: unknown) => void) => {
+        const list = winListeners.get(t) ?? []
+        list.push(fn)
+        winListeners.set(t, list)
+      },
+      removeEventListener: () => {},
+    })
+    vi.stubGlobal('document', {
+      pointerLockElement: {},
+      exitPointerLock,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })
+    const dc = new DesktopControls(
+      {
+        addEventListener: (t: string) => canvasTypes.push(t),
+        removeEventListener: () => {},
+      } as unknown as HTMLCanvasElement,
+      {
+        onLook() {},
+        onInteract() {},
+        onToggleFly() {},
+        onToggleDayNight() {},
+        onMenu() {},
+        onActivity() {},
+      },
+      { enableMouse: false },
+    )
+    expect(canvasTypes).toEqual([])
+    for (const fn of winListeners.get('touchstart') ?? []) fn({})
+    expect(exitPointerLock).toHaveBeenCalledTimes(1)
+    dc.dispose()
+  })
+
+  it('竖屏左下座椅点击入座 + 入座后全屏 88% 区域单指自由环顾（不弹悬浮摇杆、不误起身）+ 一键看窗外切换', () => {
+    let now = 2000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    vi.stubGlobal('document', { documentElement: {}, addEventListener: () => {}, removeEventListener: () => {} })
+    vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '0' }))
+
+    const canvasListeners = new Map<string, (e: unknown) => void>()
+    const canvas = {
+      clientWidth: 390,
+      clientHeight: 844,
+      addEventListener: (t: string, fn: (e: unknown) => void) => canvasListeners.set(t, fn),
+      removeEventListener: () => {},
+      setPointerCapture: () => {},
+    } as unknown as HTMLCanvasElement
+    const joyEl = {
+      classList: { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() },
+      style: {} as Record<string, string>,
+      offsetWidth: 108,
+    } as unknown as HTMLElement
+    const knobEl = { style: {} as Record<string, string> } as unknown as HTMLElement
+    const onMove = vi.fn()
+    const onLook = vi.fn()
+    const onTap = vi.fn()
+
+    const tc = new TouchControls(canvas, joyEl, knobEl, {
+      onMove,
+      onLook,
+      onTap,
+      onActivity() {},
+    })
+
+    // 1) 站立时在竖屏左下半屏（如 y=520 处的蓝色座椅坐垫，高于静止摇杆盘 y=696..844）原地轻点 → 正常触发 onTap 入座！
+    canvasListeners.get('pointerdown')?.({ pointerType: 'touch', pointerId: 1, clientX: 110, clientY: 520 })
+    now += 60
+    canvasListeners.get('pointerup')?.({ pointerType: 'touch', pointerId: 1, clientX: 112, clientY: 521 })
+    expect(onTap).toHaveBeenCalledWith(112, 521)
+
+    // 2) 入座后开启 setSeated(true)：在左中/左下客室画面（如 y=540）单指滑动 → 路由为自由转头 onLook（不弹摇杆、不误起身）！
+    tc.setSeated(true)
+    onMove.mockClear()
+    canvasListeners.get('pointerdown')?.({ pointerType: 'touch', pointerId: 2, clientX: 110, clientY: 540 })
+    canvasListeners.get('pointermove')?.({ pointerType: 'touch', pointerId: 2, clientX: 175, clientY: 530 })
+    canvasListeners.get('pointerup')?.({ pointerType: 'touch', pointerId: 2, clientX: 175, clientY: 530 })
+    expect(onLook).toHaveBeenCalledWith(65, -10)
+    expect(onMove).not.toHaveBeenCalled()
+
+    // 3) 入座后若主动按住左下角静止摇杆盘（80, 780）前推 → 依然可驱动 onMove 推杆起身
+    canvasListeners.get('pointerdown')?.({ pointerType: 'touch', pointerId: 3, clientX: 80, clientY: 780 })
+    canvasListeners.get('pointermove')?.({ pointerType: 'touch', pointerId: 3, clientX: 80, clientY: 726 })
+    expect(onMove).toHaveBeenLastCalledWith(0, 1)
+    canvasListeners.get('pointerup')?.({ pointerType: 'touch', pointerId: 3, clientX: 80, clientY: 726 })
+
+    // 4) 一键「看窗外 ⇄ 看车厢」视角切换验证
+    const p = new Player(fullShell)
+    p.sitInSeat({ index: 29, label: '6排F座', x: 1.37, z: 3.35, windowSide: 1 }, true)
+    expect(p.toggleSeatedView(true)).toBe('window')
+    expect(p.toggleSeatedView(true)).toBe('cabin')
+
+    tc.dispose()
   })
 })

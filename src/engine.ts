@@ -28,10 +28,10 @@ export interface EngineStats {
   cam?: string
 }
 
-/** 移动端竖屏（aspect < 1）适度放宽纵向 FOV（70° → 最高 84°），避免水平视野窄至 35° 造成入座/寻路局促。 */
+/** 移动端竖屏（aspect < 1）适度放宽纵向 FOV（70° → 最高 88°），将窄竖屏水平视野从 35° 拓宽至 ~49° 消除入座压迫感。 */
 export function computePortraitAwareFov(aspect: number): number {
   if (!Number.isFinite(aspect) || aspect >= 1) return 70
-  return Math.min(84, 70 + (1 - Math.max(0.35, aspect)) * 25)
+  return Math.min(88, 70 + (1 - Math.max(0.35, aspect)) * 32)
 }
 
 const IDLE_AFTER_MS = 45000 // 漫游无操作 45s 后温和降频省电（避免驻足欣赏窗外风景 5s 就变卡顿）

@@ -37,7 +37,16 @@ import { ErrorGuard } from './ui/errorGuard'
 const nextFrame = (): Promise<void> => new Promise((r) => requestAnimationFrame(() => r()))
 
 function isTouchDevice(): boolean {
-  return window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window
+  return (
+    window.matchMedia('(pointer: coarse)').matches ||
+    window.matchMedia('(hover: none)').matches ||
+    'ontouchstart' in window ||
+    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(navigator.userAgent)
+  )
+}
+
+function isPortraitViewport(): boolean {
+  return window.innerHeight > window.innerWidth
 }
 
 function updateBoot(pct: number, step: string): void {
@@ -217,41 +226,51 @@ export async function bootApp(): Promise<void> {
   const sound = new Soundscape()
 
   let resumeTipEl: HTMLElement | null = null
+  let touchControlsRef: TouchControls | null = null
 
   const sitAtSeat = (s: SeatRef): string => {
     const windowSide: -1 | 0 | 1 = s.col === 0 ? -1 : s.col === 4 ? 1 : 0
-    player.sitInSeat({
-      index: s.index,
-      label: s.label,
-      x: s.x,
-      z: s.z,
-      windowSide,
-      aisleX: 0.14,
-    })
+    player.sitInSeat(
+      {
+        index: s.index,
+        label: s.label,
+        x: s.x,
+        z: s.z,
+        windowSide,
+        aisleX: 0.14,
+      },
+      isPortraitViewport(),
+    )
+    touchControlsRef?.setSeated(true)
     resumeTipEl?.classList.remove('show')
     engine.scenicHold = true
     engine.noteActivity()
-    return `已入座 ${s.label} · 可操控面前桌板、身旁窗帘与阅读灯`
+    return `已入座 ${s.label} · 单指滑屏环顾，下方可一键看窗外或开桌板`
   }
 
   const sitAtBusinessSeat = (s: BusinessSeatRef): string => {
-    player.sitInSeat({
-      index: 1000 + s.index,
-      label: s.label,
-      x: s.x,
-      z: s.z,
-      windowSide: s.windowSide,
-      aisleX: BUSINESS_AISLE_X,
-    })
+    player.sitInSeat(
+      {
+        index: 1000 + s.index,
+        label: s.label,
+        x: s.x,
+        z: s.z,
+        windowSide: s.windowSide,
+        aisleX: BUSINESS_AISLE_X,
+      },
+      isPortraitViewport(),
+    )
+    touchControlsRef?.setSeated(true)
     resumeTipEl?.classList.remove('show')
     engine.scenicHold = true
     engine.noteActivity()
-    return `已入座 ${s.label} · 点击扶手舱壳或靠背可切换 坐姿⇄半躺⇄全平`
+    return `已入座 ${s.label} · 单指滑屏环顾，下方可切换三档躺姿`
   }
 
   const hud = new Hud(touch, {
     onJump: (p: JumpPoint) => {
       player.teleport(p.x, p.z, p.yaw)
+      touchControlsRef?.setSeated(false)
       engine.scenicHold = false
       engine.noteActivity()
       hud.toast(`已前往：${p.name}`)
@@ -278,10 +297,44 @@ export async function bootApp(): Promise<void> {
     },
     onStandUp: () => {
       if (player.standUp()) {
+        touchControlsRef?.setSeated(false)
         engine.scenicHold = false
         engine.noteActivity()
         hud.toast('已起身返回过道')
       }
+    },
+    onToggleSeatView: () => {
+      const mode = player.toggleSeatedView(isPortraitViewport())
+      engine.noteActivity()
+      hud.toast(mode === 'window' ? '视角已转向全景车窗' : '视角已回正前方客室', 1400)
+    },
+    onSeatFeature: () => {
+      if (!player.seated) return
+      if (player.seated.index >= 1000) {
+        const bs = businessCar.seats[player.seated.index - 1000]
+        if (!bs) return
+        bs.machine.cycle()
+        sound.playTrayClick()
+        engine.noteActivity()
+        hud.toast(`${bs.label} 已切换为：${bs.machine.stageLabel}`, 1600)
+        return
+      }
+      const es = seats.seats[player.seated.index]
+      if (!es) return
+      if (es.row > 0) {
+        const frontSeat = seats.seats[(es.row - 1) * 5 + es.col]
+        if (frontSeat) {
+          frontSeat.tray.toggle()
+          sound.playTrayClick()
+          engine.noteActivity()
+          hud.toast(frontSeat.tray.state === 'deploying' ? '面前小桌板已展开' : '面前小桌板已收起', 1600)
+          return
+        }
+      }
+      es.back.toggle()
+      sound.playTrayClick()
+      engine.noteActivity()
+      hud.toast(es.back.state === 'reclining' ? `${es.label} 靠背后仰调节` : `${es.label} 靠背恢复直立`, 1600)
     },
     onToggleDayNight: () => {
       dayNight.toggle()
@@ -572,7 +625,7 @@ export async function bootApp(): Promise<void> {
       engine.noteActivity()
     },
   })
-  void touchControls
+  touchControlsRef = touchControls
 
   const toggleFly = (): void => {
     if (player.seated) player.standUp()
@@ -581,57 +634,61 @@ export async function bootApp(): Promise<void> {
     hud.toast(player.freeFly ? '自由飞行：开' : '自由飞行：关')
   }
   let cursorPos: { x: number; y: number } | null = null
-  const desktopControls = new DesktopControls(canvas, {
-    onLook: (dx, dy) => {
-      player.look(-dx * lookSens, -dy * lookSens)
-      engine.noteActivity()
+  const desktopControls = new DesktopControls(
+    canvas,
+    {
+      onLook: (dx, dy) => {
+        player.look(-dx * lookSens, -dy * lookSens)
+        engine.noteActivity()
+      },
+      onInteract: () => {
+        const r =
+          desktopControls.pointerLockBlocked && cursorPos
+            ? picker.interactAt(cursorPos.x, cursorPos.y, false)
+            : picker.interactCenter()
+        if (r) {
+          hud.showTarget(r.label)
+          if (r.toast) hud.toast(r.toast)
+        }
+      },
+      onInteractAt: (x, y) => {
+        cursorPos = { x, y }
+        const r = picker.interactAt(x, y, false)
+        engine.noteActivity()
+        if (r) {
+          hud.showTarget(r.label)
+          if (r.toast) hud.toast(r.toast)
+        }
+      },
+      onCursorMove: (x, y) => {
+        cursorPos = { x, y }
+      },
+      onPointerLockBlocked: () => {
+        if (touch || touchActive) return
+        picker.setHoverEnabled(!touch)
+        resumeTip.classList.remove('show')
+        hud.toast('预览沙盒模式：按住鼠标拖拽转视角 · 直接点击座椅/物件交互', 3200)
+      },
+      onToggleFly: toggleFly,
+      onToggleDayNight: () => {
+        dayNight.toggle()
+        hud.toast(dayNight.mode === 'night' ? '切换到夜晚' : '切换到白天')
+      },
+      onMenu: () => {
+        desktopControls.unlockCause = null
+        hud.toggleMenu()
+      },
+      onActivity: () => engine.noteActivity(),
     },
-    onInteract: () => {
-      const r =
-        desktopControls.pointerLockBlocked && cursorPos
-          ? picker.interactAt(cursorPos.x, cursorPos.y, false)
-          : picker.interactCenter()
-      if (r) {
-        hud.showTarget(r.label)
-        if (r.toast) hud.toast(r.toast)
-      }
-    },
-    onInteractAt: (x, y) => {
-      cursorPos = { x, y }
-      const r = picker.interactAt(x, y, false)
-      engine.noteActivity()
-      if (r) {
-        hud.showTarget(r.label)
-        if (r.toast) hud.toast(r.toast)
-      }
-    },
-    onCursorMove: (x, y) => {
-      cursorPos = { x, y }
-    },
-    onPointerLockBlocked: () => {
-      if (touch || touchActive) return
-      picker.setHoverEnabled(!touch)
-      resumeTip.classList.remove('show')
-      hud.toast('预览沙盒模式：按住鼠标拖拽转视角 · 直接点击座椅/物件交互', 3200)
-    },
-    onToggleFly: toggleFly,
-    onToggleDayNight: () => {
-      dayNight.toggle()
-      hud.toast(dayNight.mode === 'night' ? '切换到夜晚' : '切换到白天')
-    },
-    onMenu: () => {
-      desktopControls.unlockCause = null
-      hud.toggleMenu()
-    },
-    onActivity: () => engine.noteActivity(),
-  })
+    { enableMouse: !touch },
+  )
   desktopControls.onImeKey = () => guard.report('ime', '检测到输入法组合键（kc229）：组合期间移动键不可用')
 
   const crosshair = document.createElement('div')
   crosshair.id = 'crosshair'
   crosshair.className = 'hud'
   document.getElementById('app')?.append(crosshair)
-  if (!touch) crosshair.style.display = 'none'
+  crosshair.style.display = 'none'
   const resumeTip = document.createElement('div')
   resumeTipEl = resumeTip
   resumeTip.id = 'resume-tip'
@@ -639,6 +696,7 @@ export async function bootApp(): Promise<void> {
   resumeTip.textContent = '已暂停 · 点击继续乘车探索'
   resumeTip.addEventListener('click', () => {
     resumeTip.classList.remove('show')
+    if (touch || touchActive) return
     safeRequestPointerLock(canvas, () => {
       desktopControls.pointerLockBlocked = true
       picker.setHoverEnabled(!touch)
@@ -646,24 +704,25 @@ export async function bootApp(): Promise<void> {
     engine.noteActivity()
   })
   document.getElementById('app')?.append(resumeTip)
-  document.addEventListener('pointerlockchange', () => {
-    const locked = document.pointerLockElement === canvas
-    crosshair.style.display = locked ? 'block' : 'none'
-    picker.setHoverEnabled(locked || (!touch && !touchActive && desktopControls.pointerLockBlocked))
-    const showResume =
-      !locked &&
-      !touch &&
-      !touchActive &&
-      player.seated === null &&
-      !desktopControls.pointerLockBlocked &&
-      desktopControls.active &&
-      !hud.menuOpen
-    resumeTip.classList.toggle('show', showResume)
-    if (showResume && desktopControls.unlockCause === 'unexpected') {
-      desktopControls.unlockCause = null
-      guard.report('pointerlock', '指针锁定被意外释放（页面可见且聚焦，非失焦非 ESC）')
-    }
-  })
+  if (!touch) {
+    document.addEventListener('pointerlockchange', () => {
+      const locked = document.pointerLockElement === canvas && !touchActive
+      crosshair.style.display = locked ? 'block' : 'none'
+      picker.setHoverEnabled(locked || (!touchActive && desktopControls.pointerLockBlocked))
+      const showResume =
+        !locked &&
+        !touchActive &&
+        player.seated === null &&
+        !desktopControls.pointerLockBlocked &&
+        desktopControls.active &&
+        !hud.menuOpen
+      resumeTip.classList.toggle('show', showResume)
+      if (showResume && desktopControls.unlockCause === 'unexpected') {
+        desktopControls.unlockCause = null
+        guard.report('pointerlock', '指针锁定被意外释放（页面可见且聚焦，非失焦非 ESC）')
+      }
+    })
+  }
 
   // ---- 自适应降档 ----
   const TIER_ORDER: Tier[] = ['high', 'mid', 'low']
@@ -908,6 +967,18 @@ export async function bootApp(): Promise<void> {
 
     debugPanel.update()
     governor.onFrame(dt * 1000)
+    touchControls.setSeated(player.seated !== null)
+    let seatFeatureLabel: string | null = null
+    if (player.seated) {
+      if (player.seated.index >= 1000) {
+        const bs = businessCar.seats[player.seated.index - 1000]
+        const stageShort = bs?.machine.stage === 2 ? '全平' : bs?.machine.stageLabel ?? '坐姿'
+        seatFeatureLabel = `躺姿:${stageShort}`
+      } else {
+        const es = seats.seats[player.seated.index]
+        seatFeatureLabel = es && es.row > 0 ? '小桌板' : '调靠背'
+      }
+    }
     hud.updateState({
       carLabel: `${currentCar.carNumber} ${currentCar.name}`,
       night: dayNight.isNight,
@@ -919,6 +990,7 @@ export async function bootApp(): Promise<void> {
       weatherMode: windowWorld.weatherMode,
       biomeMode: windowWorld.biomeMode,
       seatedLabel: player.seated?.label ?? null,
+      seatFeatureLabel,
       speedKmh: windowWorld.speedKmh,
       clockText: dayNight.clockText,
       periodLabel: dayNight.periodLabel,

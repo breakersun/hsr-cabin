@@ -9,7 +9,7 @@
  *   一指摇杆 + 一指视角可同时进行
  */
 
-import { clampJoyCenter, TouchRouter, type TouchZoneGeometry } from './touchRouter'
+import { clampJoyCenter, isInsideRestingJoy, TouchRouter, type TouchZoneGeometry } from './touchRouter'
 
 export interface TouchCallbacks {
   onMove(nx: number, ny: number): void // 摇杆归一化向量（x 右正，y 前正）
@@ -26,8 +26,10 @@ const DOUBLE_TAP_MS = 300
 
 export class TouchControls {
   active = false
+  private seatedMode = false
   private router = new TouchRouter()
   private stickOrigin = { x: 0, y: 0 }
+  private moveTap = { x: 0, y: 0, t: 0, id: -1, dragged: false }
   private lookLast = { x: 0, y: 0 }
   private tapStart = { x: 0, y: 0, t: 0, id: -1 }
   private lastTapTime = 0
@@ -43,7 +45,7 @@ export class TouchControls {
     canvas.addEventListener('pointermove', this.onMove)
     canvas.addEventListener('pointerup', this.onUp)
     canvas.addEventListener('pointercancel', this.onUp)
-    // 当 setPointerCapture 被浏览器拒绝或释放时，手指滑到 HUD 按钮（如 .stand-pill / #corner）上抬起不会命中 canvas；
+    // 当 setPointerCapture 被浏览器拒绝或释放时，手指滑到 HUD 按钮上抬起不会命中 canvas；
     // 在 window 层兜底监听 move/up/cancel + 失焦复位，彻底杜绝 TouchRouter 槽位泄漏导致摇杆失效。
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('pointermove', this.onMove)
@@ -54,6 +56,13 @@ export class TouchControls {
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', this.onVisChange)
     }
+  }
+
+  /** 同步入座状态：入座后将摇杆触发区收敛至左下静止圆盘，释放全屏单指自由环顾与点击交互。 */
+  setSeated(seated: boolean): void {
+    if (this.seatedMode === seated) return
+    this.seatedMode = seated
+    this.joyEl.classList?.toggle?.('seated', seated)
   }
 
   /** 当下画布几何（尺寸 + 安全区 insets）。 */
@@ -101,16 +110,13 @@ export class TouchControls {
     if (e.pointerType === 'mouse') return
     this.active = true
     this.cb.onActivity()
-    // 路由先行：TouchRouter 纯逻辑不可能抛，必须先占槽——交互成立不依赖任何
-    // 后续 DOM 调用（真机反馈 #6：旧顺序 capture 在前，Android Chrome 在滚动
-    // 接管/pointercancel 后指针失活时对其抛 InvalidStateError，异常冒到全局
-    // → 错误横幅；onDown 中断 → 触点永远进不了路由 → 输入整体 wedge）
-    const role = this.router.route(e.pointerId, e.clientX, e.clientY, this.geometry())
+    const geom = this.geometry()
+    const role = this.router.route(e.pointerId, e.clientX, e.clientY, geom, this.seatedMode)
     this.capture(e.pointerId)
     if (role === 'move') {
-      // 控制向量以真实指尖为原点（1:1 手感）；仅可视盘位置被钳制在安全区内
       this.stickOrigin = { x: e.clientX, y: e.clientY }
-      const c = clampJoyCenter(e.clientX, e.clientY, this.geometry(), JOY_RADIUS)
+      this.moveTap = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId, dragged: false }
+      const c = clampJoyCenter(e.clientX, e.clientY, geom, JOY_RADIUS)
       this.joyEl.classList.add('dynamic')
       this.positionJoy(c.x, c.y)
       this.joyEl.style.opacity = '1'
@@ -118,7 +124,6 @@ export class TouchControls {
       this.lookLast = { x: e.clientX, y: e.clientY }
       this.tapStart = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId }
     }
-    // role === null：两槽皆满，忽略
   }
 
   private onMove = (e: PointerEvent): void => {
@@ -128,6 +133,7 @@ export class TouchControls {
       let dx = e.clientX - this.stickOrigin.x
       let dy = e.clientY - this.stickOrigin.y
       const dist = Math.hypot(dx, dy)
+      if (dist >= TAP_MOVE_PX) this.moveTap.dragged = true
       if (dist > JOY_RADIUS) {
         dx = (dx / dist) * JOY_RADIUS
         dy = (dy / dist) * JOY_RADIUS
@@ -169,10 +175,25 @@ export class TouchControls {
     if (role === 'move') {
       this.cb.onMove(0, 0)
       this.resetJoyDom()
-    } else if (role === 'look') {
-      const dt = performance.now() - this.tapStart.t
-      const dist = Math.hypot(e.clientX - this.tapStart.x, e.clientY - this.tapStart.y)
+      // 竖屏下左下动态区（y >= 50%）覆盖大量近处座椅坐垫/脚踏：若手指在静止摇杆盘以外原地轻点（零拖拽），转发为场景点击交互！
       const now = performance.now()
+      const dt = now - this.moveTap.t
+      const dist = Math.hypot(e.clientX - this.moveTap.x, e.clientY - this.moveTap.y)
+      if (
+        e.pointerId === this.moveTap.id &&
+        !this.moveTap.dragged &&
+        dt < TAP_MS &&
+        dist < TAP_MOVE_PX &&
+        !isInsideRestingJoy(this.moveTap.x, this.moveTap.y, this.geometry()) &&
+        now - this.lastTapTime > DOUBLE_TAP_MS
+      ) {
+        this.lastTapTime = now
+        this.cb.onTap(e.clientX, e.clientY)
+      }
+    } else if (role === 'look') {
+      const now = performance.now()
+      const dt = now - this.tapStart.t
+      const dist = Math.hypot(e.clientX - this.tapStart.x, e.clientY - this.tapStart.y)
       if (e.pointerId === this.tapStart.id && dt < TAP_MS && dist < TAP_MOVE_PX && now - this.lastTapTime > DOUBLE_TAP_MS) {
         this.lastTapTime = now
         this.cb.onTap(e.clientX, e.clientY)

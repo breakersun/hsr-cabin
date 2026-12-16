@@ -20,12 +20,55 @@ export interface DesktopCallbacks {
   onActivity(): void
 }
 
+export interface PointerLockEnvSignals {
+  ua: string
+  coarse: boolean
+  noHover: boolean
+  touchPoints: number
+  /** 仅在浏览器支持 matchMedia 时给出是否存在精细悬停指针（Node 测试桩缺省为 null） */
+  hasFineHover: boolean | null
+}
+
 /**
- * 安全请求 Pointer Lock：同时拦截同步异常（老内核）与异步 Promise Rejection（Chromium 115+ 沙盒 iframe），
- * 杜绝未捕获 SecurityError 冒泡至 window.onerror / unhandledrejection 触发错误横幅。
+ * 判定当前设备是否允许调用 Pointer Lock（纯函数，vitest 直接覆盖）：
+ * Android Chromium / Edge Mobile 实现了 requestPointerLock 且调用会成功锁定整页触控，
+ * 弹出系统提示 "To show your cursor, switch apps, reload the page, or go back"，
+ * 导致手机无 Esc 键彻底无法操作页面（必须切后台再切回才能解锁）。
+ * 因此：凡移动端 UA、粗粒度主指针（pointer:coarse）、无悬停（hover:none，含手机开启“桌面版网站”模式），一律严禁调用 requestPointerLock！
+ */
+export function canUsePointerLock(env?: Partial<PointerLockEnvSignals>): boolean {
+  const ua =
+    env?.ua ?? (typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '')
+  if (/Android|iPhone|iPad|iPod|Mobile|HarmonyOS|Tablet/i.test(ua)) return false
+
+  const hasMM = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  const coarse = env?.coarse ?? (hasMM ? window.matchMedia('(pointer: coarse)').matches : false)
+  if (coarse) return false
+
+  const noHover = env?.noHover ?? (hasMM ? window.matchMedia('(hover: none)').matches : false)
+  if (noHover) return false
+
+  const touchPoints =
+    env?.touchPoints ??
+    (typeof navigator !== 'undefined' && typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0)
+  const hasFineHover =
+    env?.hasFineHover !== undefined
+      ? env.hasFineHover
+      : hasMM
+        ? window.matchMedia('(any-hover: hover) and (any-pointer: fine)').matches
+        : null
+  if (touchPoints > 0 && hasFineHover === false) return false
+
+  return true
+}
+
+/**
+ * 安全请求 Pointer Lock：
+ * 1) 移动端/触屏主设备直接走 onBlocked 降级，绝不调用原生 requestPointerLock（根治安卓 Edge 锁死页面）；
+ * 2) 桌面沙盒 iframe 同时拦截同步异常与异步 Promise Rejection，杜绝未捕获 SecurityError。
  */
 export function safeRequestPointerLock(el: HTMLElement, onBlocked?: () => void): void {
-  if (typeof el.requestPointerLock !== 'function') {
+  if (!canUsePointerLock() || typeof el.requestPointerLock !== 'function') {
     onBlocked?.()
     return
   }
@@ -58,13 +101,20 @@ export function classifyUnlock(
 }
 
 const DRAG_THRESHOLD_PX = 5
-/** 触摸后移动端浏览器合成 mousedown/mouseup/click 的抑制窗口（ms），杜绝单击入座/起身连发两次而无法起身 */
-const TOUCH_MOUSE_GUARD_MS = 800
+/** 触摸后移动端浏览器合成 mousedown/mouseup/click 的抑制窗口（ms） */
+const TOUCH_MOUSE_GUARD_MS = 1200
+
+export interface DesktopControlsOptions {
+  /** 触屏主设备设为 false，彻底不挂载鼠标/click/PointerLock 监听，仅保留外接键盘支持 */
+  enableMouse?: boolean
+}
 
 export class DesktopControls {
   active = false
   /** 当前环境是否因沙盒 iframe 等策略禁用了 Pointer Lock */
   pointerLockBlocked = false
+  private mouseEnabled: boolean
+  private touchLatched = false
   private keys = new Set<string>()
   private locked = false
   private lastEscapeAt = 0
@@ -86,33 +136,61 @@ export class DesktopControls {
   constructor(
     private canvas: HTMLCanvasElement,
     private cb: DesktopCallbacks,
+    opts?: DesktopControlsOptions,
   ) {
+    this.mouseEnabled = opts?.enableMouse ?? true
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('touchstart', this.onRawTouch)
     window.addEventListener('pointerdown', this.onPointerTouch)
     window.addEventListener('pointerup', this.onPointerTouch)
-    window.addEventListener('mouseup', this.onMouseUp)
-    canvas.addEventListener('mousedown', this.onMouseDown)
-    canvas.addEventListener('click', this.onClick)
-    document.addEventListener('pointerlockchange', this.onLockChange)
-    document.addEventListener('pointerlockerror', this.onLockError)
-    document.addEventListener('mousemove', this.onMouseMove)
+    if (this.mouseEnabled) {
+      window.addEventListener('mouseup', this.onMouseUp)
+      canvas.addEventListener('mousedown', this.onMouseDown)
+      canvas.addEventListener('click', this.onClick)
+      document.addEventListener('pointerlockchange', this.onLockChange)
+      document.addEventListener('pointerlockerror', this.onLockError)
+      document.addEventListener('mousemove', this.onMouseMove)
+    }
   }
 
   get pointerLocked(): boolean {
     return this.locked
   }
 
-  private onPointerTouch = (e: PointerEvent): void => {
-    if (e.pointerType && e.pointerType !== 'mouse') {
-      this.lastTouchAt = performance.now()
-      this.dragging = false
-      this.dragMoved = false
+  private emergencyExitPointerLock(): void {
+    if (typeof document !== 'undefined' && document.pointerLockElement) {
+      try {
+        ;(document as Document & { exitPointerLock?: () => void }).exitPointerLock?.()
+      } catch {
+        // ignore
+      }
     }
   }
 
-  private isRecentTouch(): boolean {
-    return performance.now() - this.lastTouchAt < TOUCH_MOUSE_GUARD_MS
+  private onRawTouch = (): void => {
+    this.touchLatched = true
+    this.lastTouchAt = performance.now()
+    this.dragging = false
+    this.dragMoved = false
+    this.emergencyExitPointerLock()
+  }
+
+  private onPointerTouch = (e: PointerEvent): void => {
+    if (e.pointerType && e.pointerType !== 'mouse') {
+      this.touchLatched = true
+      this.lastTouchAt = performance.now()
+      this.dragging = false
+      this.dragMoved = false
+      this.emergencyExitPointerLock()
+    } else if (e.pointerType === 'mouse' && performance.now() - this.lastTouchAt >= TOUCH_MOUSE_GUARD_MS) {
+      // 二合一笔记本用户真正改用物理鼠标操作时解除触屏锁存
+      this.touchLatched = false
+    }
+  }
+
+  private isTouchSuppressed(): boolean {
+    return !this.mouseEnabled || this.touchLatched || performance.now() - this.lastTouchAt < TOUCH_MOUSE_GUARD_MS
   }
 
   private markBlocked = (): void => {
@@ -147,7 +225,7 @@ export class DesktopControls {
   }
 
   private onMouseDown = (e: MouseEvent): void => {
-    if (this.isRecentTouch()) return
+    if (this.isTouchSuppressed()) return
     if (e.button !== 0 || this.locked) return
     this.active = true
     this.dragging = true
@@ -159,7 +237,7 @@ export class DesktopControls {
   }
 
   private onMouseUp = (): void => {
-    if (this.isRecentTouch()) return
+    if (this.isTouchSuppressed()) return
     if (this.dragging && this.dragMoved) {
       this.suppressNextClick = true
     }
@@ -168,7 +246,7 @@ export class DesktopControls {
   }
 
   private onClick = (e: MouseEvent): void => {
-    if (this.isRecentTouch()) return
+    if (this.isTouchSuppressed()) return
     this.active = true
     if (this.suppressNextClick) {
       this.suppressNextClick = false
@@ -178,7 +256,8 @@ export class DesktopControls {
       this.cb.onInteract()
       return
     }
-    if (this.pointerLockBlocked) {
+    if (this.pointerLockBlocked || !canUsePointerLock()) {
+      this.markBlocked()
       if (this.cb.onInteractAt) this.cb.onInteractAt(e.clientX, e.clientY)
       else this.cb.onInteract()
       return
@@ -214,7 +293,7 @@ export class DesktopControls {
   }
 
   private onMouseMove = (e: MouseEvent): void => {
-    if (this.isRecentTouch()) return
+    if (this.isTouchSuppressed()) return
     if (this.locked) {
       this.cb.onActivity()
       this.cb.onLook(e.movementX, e.movementY)
@@ -263,13 +342,16 @@ export class DesktopControls {
   dispose(): void {
     window.removeEventListener?.('keydown', this.onKeyDown)
     window.removeEventListener?.('keyup', this.onKeyUp)
+    window.removeEventListener?.('touchstart', this.onRawTouch)
     window.removeEventListener?.('pointerdown', this.onPointerTouch)
     window.removeEventListener?.('pointerup', this.onPointerTouch)
-    window.removeEventListener?.('mouseup', this.onMouseUp)
-    this.canvas.removeEventListener?.('mousedown', this.onMouseDown)
-    this.canvas.removeEventListener?.('click', this.onClick)
-    document.removeEventListener?.('pointerlockchange', this.onLockChange)
-    document.removeEventListener?.('pointerlockerror', this.onLockError)
-    document.removeEventListener?.('mousemove', this.onMouseMove)
+    if (this.mouseEnabled) {
+      window.removeEventListener?.('mouseup', this.onMouseUp)
+      this.canvas.removeEventListener?.('mousedown', this.onMouseDown)
+      this.canvas.removeEventListener?.('click', this.onClick)
+      document.removeEventListener?.('pointerlockchange', this.onLockChange)
+      document.removeEventListener?.('pointerlockerror', this.onLockError)
+      document.removeEventListener?.('mousemove', this.onMouseMove)
+    }
   }
 }

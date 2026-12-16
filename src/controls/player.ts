@@ -67,15 +67,34 @@ export class Player {
   }
 
   /** 点击坐垫入座：平滑过渡到座位乘客眼位，始终按目标座位刷新该排安全过道落点（含座位间直接换座/跨车厢换座）。 */
-  sitInSeat(pose: SeatPose): void {
+  sitInSeat(pose: SeatPose, portrait = false): void {
     if (this.freeFly) this.freeFly = false
     this.aisleReturn = { x: pose.aisleX ?? 0.14, z: pose.z }
     this.seated = pose
     this.seatTransitioning = true
     this.targetPos = { x: pose.x, y: 1.13, z: pose.z - 0.04 }
-    // 落座时默认面向车头并微偏朝向身旁车窗，立即获得最佳乘车观景视野
-    this.yaw = Math.PI - pose.windowSide * 0.36
-    this.pitch = -0.03
+    // 落座时默认面向车头并微偏朝向身旁车窗；竖屏水平视野较窄，偏转角加大至 0.56 rad 让车窗山水立刻映入眼帘
+    const side = pose.windowSide !== 0 ? pose.windowSide : pose.x < 0 ? -1 : 1
+    const yawBias = pose.windowSide !== 0 ? (portrait ? 0.56 : 0.36) : portrait ? 0.32 : 0.18
+    this.yaw = Math.PI - side * yawBias
+    this.pitch = portrait ? -0.05 : -0.03
+  }
+
+  /** 入座状态下在「侧看全景车窗」与「正看前排桌板/客室」之间一键切换（移动端竖屏极高频操作）。 */
+  toggleSeatedView(portrait = false): 'window' | 'cabin' {
+    if (!this.seated) return 'cabin'
+    const side = this.seated.windowSide !== 0 ? this.seated.windowSide : this.seated.x < 0 ? -1 : 1
+    const winYaw = Math.PI - side * (portrait ? 1.02 : 0.86)
+    const cabYaw = Math.PI - side * 0.16
+    const diffToWin = Math.abs(Math.atan2(Math.sin(this.yaw - winYaw), Math.cos(this.yaw - winYaw)))
+    if (diffToWin > 0.35) {
+      this.yaw = winYaw
+      this.pitch = -0.03
+      return 'window'
+    }
+    this.yaw = cabYaw
+    this.pitch = -0.08
+    return 'cabin'
   }
 
   /** 起身回到该排过道。 */
