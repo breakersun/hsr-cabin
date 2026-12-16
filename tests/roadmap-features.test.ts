@@ -63,10 +63,13 @@ describe('Phase A–C 新增核心状态机', () => {
     expect(m.angleRad).toBeCloseTo(0, 4)
   })
 
-  it('WcDoorMachine：门关时内部自动裁剪，推开后可通行，反锁时联动占用状态', () => {
+  it('WcDoorMachine：门关时远距自动裁剪，人在里面关门/反锁/解锁时开关与内部永不消失，且内部解锁自动开门', () => {
     const m = new WcDoorMachine(0.5)
     expect(m.isPassable).toBe(false)
     expect(m.isInteriorVisible).toBe(false)
+    expect(m.shouldRenderInterior(false)).toBe(false)
+    // 即使门完全关闭且未反锁，只要玩家身处包间内（playerInside=true），内部绝不可裁剪消失！
+    expect(m.shouldRenderInterior(true)).toBe(true)
 
     m.toggleDoor()
     m.update(0.1)
@@ -74,11 +77,27 @@ describe('Phase A–C 新增核心状态机', () => {
     for (let i = 0; i < 12; i++) m.update(0.05)
     expect(m.isPassable).toBe(true)
 
-    // 反锁自动关门但保持内部可见（玩家人在里面）
+    // 1) 在内部点击门扇仅关门不反锁：openness 归零后 shouldRenderInterior(true) 依然保持 true
+    expect(m.toggleDoor()).toBe(false)
+    for (let i = 0; i < 15; i++) m.update(0.05)
+    expect(m.openness).toBe(0)
+    expect(m.locked).toBe(false)
+    expect(m.shouldRenderInterior(true)).toBe(true)
+
+    // 2) 点击反锁开关：自动关门并上锁
     expect(m.toggleLock()).toBe(true)
     expect(m.open).toBe(false)
     expect(m.locked).toBe(true)
     expect(m.isInteriorVisible).toBe(true)
+    expect(m.shouldRenderInterior(true)).toBe(true)
+
+    // 3) 再次点击反锁开关解锁：自动解锁并同步滑开门扇（open = true），一步走出绝不卡门或消失
+    expect(m.toggleLock()).toBe(false)
+    expect(m.locked).toBe(false)
+    expect(m.open).toBe(true)
+    expect(m.shouldRenderInterior(true)).toBe(true)
+    for (let i = 0; i < 15; i++) m.update(0.05)
+    expect(m.isPassable).toBe(true)
   })
 })
 

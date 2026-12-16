@@ -335,10 +335,20 @@ export class WcDoorMachine {
     return this.open
   }
 
+  /**
+   * 卫生间内部电子门控/反锁开关：
+   * - 未反锁时点击：自动关门并上锁（open = false, locked = true）
+   * - 已反锁时点击：自动解锁并滑开门扇（locked = false, open = true），一步即可走出包间
+   */
   toggleLock(): boolean {
-    if (this.open) this.open = false
-    this.locked = !this.locked
-    return this.locked
+    if (!this.locked) {
+      this.open = false
+      this.locked = true
+      return true
+    }
+    this.locked = false
+    this.open = true
+    return false
   }
 
   get isPassable(): boolean {
@@ -349,12 +359,21 @@ export class WcDoorMachine {
     return this.openness > 0.02 || this.locked
   }
 
+  /** 只要玩家身处卫生间内/门口、门未完全闭合或处于反锁状态，卫生间内部设施与开关绝不裁剪隐藏。 */
+  shouldRenderInterior(playerInsideOrNear = false): boolean {
+    return playerInsideOrNear || this.isInteriorVisible
+  }
+
   update(dt: number): boolean {
     const target = this.open ? 1 : 0
-    if (Math.abs(target - this.openness) <= 1e-4) return false
+    if (Math.abs(target - this.openness) <= 1e-4) {
+      this.openness = target
+      return false
+    }
     const step = dt / this.moveTime
     if (this.openness < target) this.openness = Math.min(target, this.openness + step)
     else this.openness = Math.max(target, this.openness - step)
+    if (Math.abs(target - this.openness) <= 1e-4) this.openness = target
     return true
   }
 }

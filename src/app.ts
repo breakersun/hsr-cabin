@@ -599,17 +599,36 @@ export async function bootApp(): Promise<void> {
     },
   })
   picker.register(interior.wcDoorMeshRef, {
-    label: () => (interior.wcDoor.open ? '卫生间推拉门（点击关闭）' : '卫生间推拉门（点击推开进入）'),
+    label: () =>
+      interior.wcDoor.open
+        ? '卫生间推拉门（点击关闭）'
+        : interior.isWcOccupied
+          ? '卫生间推拉门（已反锁 · 点击解锁推开）'
+          : '卫生间推拉门（点击推开进入）',
     onInteract: () => {
       sound.playDoorSound()
       return interior.toggleWcDoor()
     },
   })
   picker.register(interior.wcLockMeshRef, {
-    label: () => (interior.isWcOccupied ? '卫生间反锁旋钮（点击解锁）' : '卫生间反锁旋钮（点击反锁）'),
+    label: () => {
+      if (interior.isPlayerInsideWc(player.x, player.z)) {
+        return interior.isWcOccupied
+          ? '卫生间内侧门控开关（已反锁 · 点击解锁并开门）'
+          : '卫生间内侧门控开关（点击关门并反锁）'
+      }
+      return interior.wcDoor.open
+        ? '卫生间外侧门控开关（点击关门）'
+        : '卫生间外侧门控开关（点击开门进入）'
+    },
     onInteract: () => {
-      sound.playTrayClick()
-      return interior.toggleWcLock()
+      if (interior.isPlayerInsideWc(player.x, player.z)) {
+        sound.playTrayClick()
+        sound.playDoorSound()
+        return interior.toggleWcLock()
+      }
+      sound.playDoorSound()
+      return interior.toggleWcDoor()
     },
   })
   picker.register(doors.panelMeshRef, {
@@ -985,7 +1004,7 @@ export async function bootApp(): Promise<void> {
     if (doors.update(dt)) doorAnim = true
 
     const seatsAnim = seats.update(dt)
-    const interiorAnim = interior.update(dt)
+    const interiorAnim = interior.update(dt, player.x, player.z)
     const bizAnim = businessCar.chunk.group.visible ? businessCar.update(dt) : false
     const cafeAnim = cafeCar.chunk.group.visible ? cafeCar.update(dt) : false
     dayNight.update(dt)

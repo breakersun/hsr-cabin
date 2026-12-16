@@ -215,6 +215,108 @@ function buildSuitcaseGeometry(): BufferGeometry {
   ])
 }
 
+/** 卫生间内外双侧自发光电子门控与反锁触控面板（彻底解决关门后舱内光线变暗及无标识看不清开关问题） */
+function createWcControlPanelController(): {
+  mat: MeshBasicMaterial
+  update(open: boolean, locked: boolean): void
+  dispose(): void
+} {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    const fallback = new MeshBasicMaterial({ color: 0x22c55e })
+    return {
+      mat: fallback,
+      update: (_open, locked) => {
+        fallback.color.setHex(locked ? 0xef4444 : 0x22c55e)
+      },
+      dispose: () => fallback.dispose(),
+    }
+  }
+  const c = document.createElement('canvas')
+  c.width = 256
+  c.height = 320
+  const ctx = c.getContext?.('2d')
+  if (!ctx) {
+    const fallback = new MeshBasicMaterial({ color: 0x22c55e })
+    return {
+      mat: fallback,
+      update: (_open, locked) => {
+        fallback.color.setHex(locked ? 0xef4444 : 0x22c55e)
+      },
+      dispose: () => fallback.dispose(),
+    }
+  }
+
+  const tex = new CanvasTexture(c)
+  tex.colorSpace = SRGBColorSpace
+  tex.magFilter = LinearFilter
+  const mat = new MeshBasicMaterial({ map: tex })
+  let lastKey = ''
+
+  const draw = (open: boolean, locked: boolean): void => {
+    const key = `${open ? 1 : 0}|${locked ? 1 : 0}`
+    if (key === lastKey) return
+    lastKey = key
+
+    // 深色金属拉丝玻璃背板与银灰倒角外框
+    ctx.fillStyle = '#0f172a'
+    ctx.fillRect(0, 0, 256, 320)
+    ctx.strokeStyle = '#94a3b8'
+    ctx.lineWidth = 8
+    ctx.strokeRect(6, 6, 244, 308)
+
+    // 顶部状态指示灯栏
+    const headerBg = locked ? '#991b1b' : '#065f46'
+    const headerBorder = locked ? '#f87171' : '#34d399'
+    const statusText = locked ? '🔒 已反锁 · 有人' : open ? '● 门已开 · 未锁' : '● 无人 · 未反锁'
+    ctx.fillStyle = headerBg
+    ctx.fillRect(20, 22, 216, 54)
+    ctx.strokeStyle = headerBorder
+    ctx.lineWidth = 3
+    ctx.strokeRect(20, 22, 216, 54)
+    ctx.fillStyle = '#ffffff'
+    ctx.font = 'bold 23px system-ui, "PingFang SC", sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(statusText, 128, 50)
+
+    // 中央大号自发光圆形触控主按键
+    const cx = 128
+    const cy = 172
+    const r = 70
+    ctx.fillStyle = locked ? '#451a03' : '#064e3b'
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.strokeStyle = locked ? '#fb923c' : '#2ee878'
+    ctx.lineWidth = 8
+    ctx.stroke()
+
+    ctx.fillStyle = locked ? '#fed7aa' : '#ecfdf5'
+    ctx.font = 'bold 28px system-ui, "PingFang SC", sans-serif'
+    ctx.fillText(locked ? '解锁开门' : open ? '关门锁门' : '开门 / 锁门', cx, cy - 10)
+    ctx.fillStyle = locked ? '#fdba74' : '#86efac'
+    ctx.font = 'bold 16px system-ui, sans-serif'
+    ctx.fillText(locked ? 'UNLOCK & OPEN' : 'DOOR / LOCK', cx, cy + 24)
+
+    // 底部高对比操作提示
+    ctx.fillStyle = '#e2e8f0'
+    ctx.font = 'bold 17px system-ui, "PingFang SC", sans-serif'
+    ctx.fillText(locked ? '点击自动解锁并开门' : '门内点锁门 · 门外点开关', 128, 280)
+
+    tex.needsUpdate = true
+  }
+
+  draw(false, false)
+  return {
+    mat,
+    update: draw,
+    dispose: () => {
+      tex.dispose()
+      mat.dispose()
+    },
+  }
+}
+
 export class Interior {
   group = new Group()
   colliders: AABB[] = []
@@ -234,7 +336,7 @@ export class Interior {
   private boilerBody!: Mesh
   private wcDoorMesh!: Mesh
   private wcLockMesh!: Mesh
-  private wcLockMat!: MeshStandardMaterial
+  private wcPanelCtrl!: ReturnType<typeof createWcControlPanelController>
   private wcInteriorGroup = new Group()
   private lastWcPassable = false
   private onWcPassableChange?: (passable: boolean) => void
@@ -685,23 +787,42 @@ export class Interior {
       boxSpecToGeo({ w: 1.02, h: 2.28, d: 0.09, x: -1.13, y: 1.14, z: wcZ0, aoBottom: 0.72, aoTop: 0.9 }),
       boxSpecToGeo({ w: 1.02, h: 2.28, d: 0.09, x: -1.13, y: 1.14, z: wcZ1, aoBottom: 0.72, aoTop: 0.9 }),
     )
-    // 可点击推拉门扇（沿 Z 轴平滑滑入墙体暗槽）
+    // 可点击推拉门扇（居中嵌于 -0.62 门槽，内外双侧均配立体拉手，从卫生间内部也能清晰识别门扇边缘）
     const wcDoorGeo = mergeBufferGeometries([
       boxSpecToGeo({ w: 0.036, h: 1.96, d: 0.84, x: 0, y: 0.99, z: 0, r: 0.012, aoBottom: 0.76 }),
-      boxSpecToGeo({ w: 0.06, h: 0.032, d: 0.14, x: 0.03, y: 1.02, z: 0.3, r: 0.008 }),
+      boxSpecToGeo({ w: 0.024, h: 0.16, d: 0.04, x: 0.026, y: 1.04, z: 0.28, r: 0.006 }), // 外侧拉手
+      boxSpecToGeo({ w: 0.024, h: 0.16, d: 0.04, x: -0.026, y: 1.04, z: 0.28, r: 0.006 }), // 内侧拉手
     ])
     this.wcDoorMesh = new Mesh(wcDoorGeo, mats.wood)
-    this.wcDoorMesh.position.set(-0.6, 0, -7.52)
+    this.wcDoorMesh.position.set(-0.62, 0, -7.52)
     this.group.add(this.wcDoorMesh)
 
     darkGeos.push(
       boxSpecToGeo({ w: 0.44, h: 0.68, d: 0.04, x: -1.14, y: 0.72, z: wcZ0 + 0.04, r: 0.01 }),
+      // 卫生间电子门控/反锁开关深色底座壳（门内左右双门框各一块 + 门外过道侧一块，0 新增 Draw Call）
+      boxSpecToGeo({ w: 0.028, h: 0.25, d: 0.2, x: -0.678, y: 1.24, z: -6.95, r: 0.008 }),
+      boxSpecToGeo({ w: 0.028, h: 0.25, d: 0.2, x: -0.678, y: 1.24, z: -8.09, r: 0.008 }),
+      boxSpecToGeo({ w: 0.024, h: 0.22, d: 0.17, x: -0.565, y: 1.24, z: -6.95, r: 0.008 }),
     )
     signAtlasGeos.push(
-      remapAtlasUv(new PlaneGeometry(0.3, 0.15), 2).rotateY(Math.PI / 2).translate(-0.566, 1.58, -6.58),
+      remapAtlasUv(new PlaneGeometry(0.3, 0.15), 2).rotateY(Math.PI / 2).translate(-0.566, 1.62, -6.58),
     )
 
-    // 卫生间内部细部网格（坐便器 + 小洗手盆 + 镜面 + 红色紧急呼叫按钮 + 反锁旋钮），门关时自动裁剪
+    // 独立常驻的自发光电子门控与反锁触控面板（直接挂在 this.group 上，永不随内部裁剪而消失！）
+    // 门内前后两侧门框（z = -6.95 与 z = -8.09）同步显示，竖屏在包间内朝任意一侧转身均一眼可见
+    this.wcPanelCtrl = createWcControlPanelController()
+    this.disposables.push(this.wcPanelCtrl)
+    const wcPanelGeo = mergeBufferGeometries([
+      new PlaneGeometry(0.18, 0.23).rotateY(-Math.PI / 2).translate(-0.694, 1.24, -6.95), // 门内前侧主控屏
+      new PlaneGeometry(0.18, 0.23).rotateY(-Math.PI / 2).translate(-0.694, 1.24, -8.09), // 门内后侧联动屏
+      new PlaneGeometry(0.15, 0.2).rotateY(Math.PI / 2).translate(-0.551, 1.24, -6.95), // 门外过道触控屏
+    ])
+    this.wcLockMesh = new Mesh(wcPanelGeo, this.wcPanelCtrl.mat)
+    this.group.add(this.wcLockMesh)
+
+    // 卫生间内部细部网格（顶置柔光照明灯盘 + 坐便器 + 小洗手盆 + 镜面 + 红色紧急呼叫按钮）
+    const wcCeilingLamp = new Mesh(new BoxGeometry(0.36, 0.026, 0.88), mats.stripOn)
+    wcCeilingLamp.position.set(-1.14, 2.25, -7.45)
     const wcPorcelain = mergeBufferGeometries([
       // 坐便器底座 + 座圈 + 水箱
       cylSpecToGeo({ rt: 0.19, rb: 0.15, h: 0.42, x: -1.24, y: 0.21, z: -8.38, segs: 12 }),
@@ -719,21 +840,12 @@ export class Interior {
     wcMirror.position.set(-1.58, 1.38, -6.52)
     const wcSos = new Mesh(roundedBoxGeometry(0.03, 0.11, 0.09, 0.01), mats.safetyRed)
     wcSos.position.set(-1.58, 1.05, -7.85)
-    this.wcLockMat = new MeshStandardMaterial({
-      color: 0x30ff60,
-      emissive: 0x30ff60,
-      emissiveIntensity: 0.9,
-      roughness: 0.35,
-    })
-    this.disposables.push(this.wcLockMat)
-    this.wcLockMesh = new Mesh(roundedBoxGeometry(0.04, 0.14, 0.09, 0.01), this.wcLockMat)
-    this.wcLockMesh.position.set(-0.68, 1.15, -7.02)
     this.wcInteriorGroup.add(
+      wcCeilingLamp,
       new Mesh(wcPorcelain, mats.porcelain),
       new Mesh(wcMetal, mats.metal),
       wcMirror,
       wcSos,
-      this.wcLockMesh,
     )
     this.wcInteriorGroup.visible = false
     this.group.add(this.wcInteriorGroup)
@@ -912,12 +1024,24 @@ export class Interior {
 
   toggleWcDoor(): string {
     const opened = this.wcDoor.toggleDoor()
-    return opened ? '卫生间门已推开，可步入查看' : '卫生间门已关闭'
+    return opened ? '卫生间门已推开，可步入使用' : '卫生间门已关闭（点击门旁电子开关可反锁或开门）'
   }
 
   toggleWcLock(): string {
     const locked = this.wcDoor.toggleLock()
-    return locked ? '卫生间已反锁 · 客室 LED 屏已切换「卫生间：有人」' : '卫生间已解锁 · 恢复「无人」状态'
+    return locked
+      ? '卫生间门已关闭并反锁 · 再次点击门旁发光开关即可解锁开门'
+      : '卫生间已解锁并自动开门，可直接走出'
+  }
+
+  /** 判断玩家是否已步入卫生间包间内部（x < -0.62 且处于包间纵深范围内）。 */
+  isPlayerInsideWc(px: number, pz: number): boolean {
+    return px < -0.62 && pz >= -9.05 && pz <= -5.9
+  }
+
+  /** 判断玩家是否处于卫生间内部或紧邻门口（用于防止人在里面关门未反锁时内部设施被裁剪）。 */
+  isPlayerNearWc(px: number, pz: number): boolean {
+    return px < -0.35 && pz >= -9.25 && pz <= -5.7
   }
 
   setOnWcPassableChange(cb: (passable: boolean) => void): void {
@@ -928,7 +1052,7 @@ export class Interior {
     return this.wcDoor.locked
   }
 
-  update(dt: number): boolean {
+  update(dt: number, playerX = 0, playerZ = 0): boolean {
     let animating = false
     for (const c of this.curtains) {
       const before = c.machine.amount
@@ -982,20 +1106,14 @@ export class Interior {
       this.bagsMesh.instanceMatrix.needsUpdate = true
     }
 
-    // ---- 卫生间推拉门、反锁灯与门关内部裁剪 ----
+    // ---- 卫生间推拉门、内外自发光触控开关与在场防裁剪保护 ----
     if (this.wcDoor.update(dt)) {
       animating = true
       const e = 1 - (1 - this.wcDoor.openness) * (1 - this.wcDoor.openness)
       this.wcDoorMesh.position.z = -7.52 - e * 0.78
     }
-    this.wcInteriorGroup.visible = this.wcDoor.isInteriorVisible
-    if (this.wcDoor.locked) {
-      this.wcLockMat.color.setHex(0xff3b30)
-      this.wcLockMat.emissive.setHex(0xff3b30)
-    } else {
-      this.wcLockMat.color.setHex(0x30ff60)
-      this.wcLockMat.emissive.setHex(0x30ff60)
-    }
+    this.wcInteriorGroup.visible = this.wcDoor.shouldRenderInterior(this.isPlayerNearWc(playerX, playerZ))
+    this.wcPanelCtrl.update(this.wcDoor.open, this.wcDoor.locked)
     const wcPassable = this.wcDoor.isPassable
     if (wcPassable !== this.lastWcPassable) {
       this.lastWcPassable = wcPassable
