@@ -32,6 +32,7 @@ export interface HudCallbacks {
   onBiome(b: BiomeId | 'auto'): void
   onStationStop(): void
   onToggleSound(): void
+  onHorn(): void
   onQuality(q: 'auto' | 'low' | 'mid' | 'high'): void
   onToggleFly(): void
   onToggleDemo(): void
@@ -68,7 +69,7 @@ const el = (tag: string, cls: string, text?: string): HTMLElement => {
 
 /** 6 大全列快捷跳转点（PRD §3.1/§4.1：司机室 / 商务座 / 二等座 / 餐车 / 卫生间 / 电茶炉） */
 export const JUMP_POINTS: JumpPoint[] = [
-  { id: 'cab', name: '司机室', x: 0, z: 36.1, yaw: Math.PI },
+  { id: 'cab', name: '司机室', x: 0, z: 35.68, yaw: Math.PI },
   { id: 'business', name: '商务座', x: BUSINESS_AISLE_X, z: 17.3, yaw: Math.PI },
   { id: 'economy', name: '二等座', x: 0.14, z: 7.5, yaw: 0 },
   { id: 'cafe', name: '餐车吧台', x: 0.18, z: -16.8, yaw: 0 },
@@ -119,10 +120,10 @@ export class Hud {
     badge.append(this.badgeLine1, this.badgeLine2)
     this.root.append(badge)
 
-    // 顶部右：快捷车厢音效按钮 + 菜单按钮
+    // 顶部右：快捷车厢音效按钮（默认开启）+ 菜单按钮
     const menuWrap = el('div', 'hud', '')
     menuWrap.id = 'menu-wrap'
-    this.soundQuickBtn = el('button', 'hud-btn', '静音')
+    this.soundQuickBtn = el('button', 'hud-btn on', '音效:开')
     this.soundQuickBtn.setAttribute('aria-label', '切换车厢环境音')
     this.soundQuickBtn.addEventListener('click', () => this.cb.onToggleSound())
     const menuBtn = el('button', 'hud-btn', '菜单')
@@ -239,15 +240,17 @@ export class Hud {
 
     // 5) 模式与辅助
     const flyRow = buildSection('模式与系统')
-    this.soundMenuBtn = el('button', 'hud-btn', '车厢音效')
+    this.soundMenuBtn = el('button', 'hud-btn on', '车厢音效')
     this.soundMenuBtn.addEventListener('click', () => this.cb.onToggleSound())
+    const hornBtn = el('button', 'hud-btn', '列车鸣笛')
+    hornBtn.addEventListener('click', () => this.cb.onHorn())
     this.flyBtn = el('button', 'hud-btn', '自由飞行')
     this.flyBtn.addEventListener('click', () => this.cb.onToggleFly())
     this.demoBtn = el('button', 'hud-btn', '常亮演示')
     this.demoBtn.addEventListener('click', () => this.cb.onToggleDemo())
     const fsBtn = el('button', 'hud-btn', '全屏')
     fsBtn.addEventListener('click', () => this.cb.onFullscreen())
-    flyRow.append(this.soundMenuBtn, this.flyBtn, this.demoBtn, fsBtn)
+    flyRow.append(this.soundMenuBtn, hornBtn, this.flyBtn, this.demoBtn, fsBtn)
     this.root.append(this.menuEl)
 
     // 入座态专属乘车操控坞（一键起身走动 + 看窗外/看车厢视角切换 + 面前桌板/三档躺姿快捷控制）
@@ -331,8 +334,8 @@ export class Hud {
 
   private setHintText(): void {
     const txt = this.isTouch
-      ? '左下摇杆行走 · 滑屏转视角 · 点座椅/茶炉/咖啡/卫生间交互'
-      : 'WASD 穿行全列 · 点击/E 交互(入座/转椅/行李/茶炉/咖啡/卫生间) · N 昼夜 · F 飞行'
+      ? '左下摇杆行走 · 滑屏转视角 · 点全列座椅/驾驶台风笛/茶炉/咖啡交互'
+      : 'WASD 穿行全列 · 点击/E 入座或交互 · H 鸣笛 · N 昼夜 · F 飞行'
     this.hintEl.prepend(document.createTextNode(txt + '  '))
   }
 

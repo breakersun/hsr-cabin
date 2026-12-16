@@ -140,3 +140,94 @@ describe('Phase B 多车厢分块距离裁剪（守住移动端性能红线）',
     expect(backward.visible).toEqual([true, true, false, false])
   })
 })
+
+describe('默认声景与全列驾驶室/餐车入座及碰撞安全验证', () => {
+  it('Soundscape 默认开启声音，且无 WebAudio 环境下调用 playHorn / unlockFromGesture / toggle 安全无异常', async () => {
+    const { Soundscape } = await import('../src/interaction/soundscape')
+    const s = new Soundscape()
+    expect(s.enabled).toBe(true)
+    expect(() => s.unlockFromGesture()).not.toThrow()
+    expect(() => s.playHorn(true)).not.toThrow()
+    expect(() => s.playHorn(false)).not.toThrow()
+    expect(s.toggle()).toBe(false)
+    expect(s.toggle()).toBe(true)
+  })
+
+  it('DriverCab 与 CafeCar 全部座位（主/副驾 2 座 + 餐车吧台/卡座 14 座）均可顺畅入座且起身完全无碰撞卡死', async () => {
+    const { MeshBasicMaterial, MeshStandardMaterial } = await import('three')
+    const { CafeCar, DriverCab } = await import('../src/world/consist')
+    const { CollisionWorld, makeAabb } = await import('../src/physics/collision')
+    const { Player } = await import('../src/controls/player')
+
+    const std = new MeshStandardMaterial()
+    const basic = new MeshBasicMaterial()
+    const dummyMats = {
+      floor: std,
+      ceiling: std,
+      wallLower: std,
+      wallUpper: std,
+      pillar: std,
+      glass: std,
+      curtain: std,
+      seatFabric: std,
+      seatFrame: std,
+      headrest: std,
+      armrest: std,
+      tray: std,
+      metal: std,
+      darkPanel: std,
+      luggageRack: std,
+      wood: std,
+      mirror: std,
+      safetyRed: std,
+      porcelain: std,
+      contactShadow: basic,
+      stripOn: std,
+      stripDim: std,
+      livery: std,
+      dispose: () => {},
+    }
+
+    const cab = new DriverCab(dummyMats)
+    const cafe = new CafeCar(dummyMats)
+    expect(cab.seats.length).toBe(2)
+    expect(cab.hornMeshRef).toBeTruthy()
+    expect(cafe.seats.length).toBe(14)
+    expect(cafe.seatByPart('stools', 0)?.label).toContain('吧台')
+    expect(cafe.seatByPart('booths', 0)?.label).toContain('卡座')
+
+    const world = new CollisionWorld()
+    for (const c of [...cab.chunk.colliders, ...cafe.chunk.colliders]) world.addStatic(c)
+    const player = new Player(makeAabb(0, 1.15, 2.25, 1.6, 1.8, 37.5))
+
+    for (const s of [...cab.seats, ...cafe.seats]) {
+      player.sitInSeat({
+        index: 2000 + s.index,
+        label: s.label,
+        x: s.x,
+        z: s.z,
+        windowSide: s.windowSide,
+        aisleX: s.aisleX,
+        standZ: s.standZ,
+        seatY: s.seatY,
+        seatZOffset: s.seatZOffset,
+        initialYaw: s.initialYaw,
+        initialPitch: s.initialPitch,
+        altYaw: s.altYaw,
+        altPitch: s.altPitch,
+      })
+      for (let k = 0; k < 40; k++) player.updateSeatTransition(0.03)
+      expect(player.seated?.label).toBe(s.label)
+
+      // 起身并验证在落点可自由前后行走不卡碰撞盒
+      expect(player.standUp()).toBe(true)
+      for (let k = 0; k < 40; k++) player.updateSeatTransition(0.03)
+      expect(player.seated).toBeNull()
+      const zBefore = player.z
+      player.yaw = s.z > 0 ? 0 : Math.PI // 朝车厢纵深畅通方向迈步
+      player.move({ forward: 1, strafe: 0, run: false }, 0.1, world)
+      expect(Math.abs(player.z - zBefore)).toBeGreaterThan(0.05)
+    }
+  })
+})
+

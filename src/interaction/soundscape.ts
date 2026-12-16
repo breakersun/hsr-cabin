@@ -1,14 +1,14 @@
 /**
- * 零外部资产 WebAudio 程序化高铁车厢声景（PRD §11/§12：默认静音，用户一键开启）：
+ * 零外部资产 WebAudio 程序化高铁车厢声景（默认开启，首次触控/点击自动解锁音频上下文）：
  * - 轮轨滚动与转向架空气弹簧低频底噪（随实时车速 0..350km/h 动态变频调幅，停站即静）
+ * - 复兴号双音风笛鸣笛声（进隧道前、出站发车、高速巡航定时远鸣及驾驶台手动拉笛）
  * - 车厢空调微风与隧道混响滤波（进入隧道时低频共鸣增强）
- * - 对向动车 700km/h 交会气动多普勒呼啸声
- * - 进出站“叮—咚”柔和双音报站提示音
+ * - 对向动车 700km/h 交会气动多普勒呼啸声 + 进出站“叮—咚”柔和双音报站提示音
  * - 标签页切后台立即 suspend，保证后台 CPU 归零
  */
 
 export class Soundscape {
-  enabled = false
+  enabled = true
   private ctx: AudioContext | null = null
   private masterGain: GainNode | null = null
   private rumbleGain: GainNode | null = null
@@ -19,10 +19,34 @@ export class Soundscape {
   private rainFilter: BiquadFilterNode | null = null
   private noiseBuffer: AudioBuffer | null = null
   private lastWhooshAt = 0
+  private lastHornAt = -10
+  private welcomeHornPlayed = false
+  private runningElapsed = 0
+  private cruiseHornTimer = 18
+  private wasInTunnel = false
+
+  constructor(defaultEnabled = true) {
+    this.enabled = defaultEnabled
+    if (defaultEnabled && typeof window !== 'undefined') {
+      this.setEnabled(true)
+    }
+  }
 
   toggle(): boolean {
     this.setEnabled(!this.enabled)
     return this.enabled
+  }
+
+  /** 首次用户交互手势（触屏/鼠标/按键）时静默唤醒被浏览器策略挂起的 AudioContext。 */
+  unlockFromGesture(): void {
+    if (!this.enabled) return
+    this.ensureGraph()
+    if (this.ctx && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {})
+    }
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(0.85, this.ctx.currentTime, 0.15)
+    }
   }
 
   setEnabled(on: boolean): void {
@@ -30,7 +54,7 @@ export class Soundscape {
     if (on) {
       this.ensureGraph()
       if (this.ctx && this.ctx.state === 'suspended') {
-        void this.ctx.resume()
+        void this.ctx.resume().catch(() => {})
       }
       if (this.masterGain && this.ctx) {
         this.masterGain.gain.setTargetAtTime(0.85, this.ctx.currentTime, 0.15)
@@ -43,14 +67,14 @@ export class Soundscape {
   onVisibilityChange(visible: boolean): void {
     if (!this.ctx) return
     if (!visible) {
-      void this.ctx.suspend()
+      void this.ctx.suspend().catch(() => {})
     } else if (this.enabled && this.ctx.state === 'suspended') {
-      void this.ctx.resume()
+      void this.ctx.resume().catch(() => {})
     }
   }
 
   private ensureGraph(): void {
-    if (this.ctx) return
+    if (this.ctx || typeof window === 'undefined') return
     const AudioCtor =
       window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     if (!AudioCtor) return
@@ -139,13 +163,15 @@ export class Soundscape {
     this.rainGain = g3
   }
 
-  /** 每帧同步车速、隧道深度、会车脉冲、报站钟声与小雨雨声。 */
+  /** 每帧同步车速、隧道深度、会车脉冲、报站钟声、小雨雨声与列车风笛鸣笛。 */
   update(
     speedKmh: number,
     tunnelAmount: number,
     passingPulse: number,
     stationChime: boolean,
     rainAmount = 0,
+    dt = 0.016,
+    departingPulse = false,
   ): void {
     if (!this.enabled || !this.ctx || !this.rumbleGain || !this.rumbleFilter || !this.windGain || !this.windFilter) {
       return
@@ -178,6 +204,106 @@ export class Soundscape {
     }
     if (stationChime) {
       this.playStationChime()
+    }
+
+    // ---- 列车双音风笛自动鸣笛逻辑（音频上下文激活后首鸣 + 进隧道预警 + 出站发车 + 巡航远鸣）----
+    const enteringTunnel = tunnelAmount > 0.08 && !this.wasInTunnel
+    this.wasInTunnel = tunnelAmount > 0.08
+
+    if (this.ctx.state === 'running') {
+      this.runningElapsed += Math.min(0.1, Math.max(0, dt))
+      if (!this.welcomeHornPlayed && this.runningElapsed >= 0.85) {
+        this.welcomeHornPlayed = true
+        this.playHorn(false)
+      } else if ((enteringTunnel || departingPulse) && now - this.lastHornAt > 5.0) {
+        this.playHorn(true)
+      } else if (speedKmh > 120) {
+        this.cruiseHornTimer -= Math.min(0.1, Math.max(0, dt))
+        if (this.cruiseHornTimer <= 0) {
+          this.cruiseHornTimer = 21 + (Math.round(now * 13) % 7)
+          if (now - this.lastHornAt > 6.0) {
+            this.playHorn(true)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * 复兴号 CR400 双音压缩空气风笛鸣笛声（370Hz F#4 + 440Hz A4 + 554.37Hz 泛音 + 气动嘶声与车体隔音温暖共鸣）：
+   * - longBlast=true：标准行车长声风笛（~1.35s）
+   * - longBlast=false：清脆双短/迎宾鸣笛（短 0.28s + 长 0.85s）
+   */
+  playHorn(longBlast = true): void {
+    if (!this.enabled) return
+    this.unlockFromGesture()
+    if (!this.ctx || !this.masterGain) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    if (now - this.lastHornAt < 0.45) return
+    this.lastHornAt = now
+
+    const pulses: [number, number][] = longBlast ? [[0, 1.25]] : [[0, 0.26], [0.38, 0.82]]
+    for (const [offset, dur] of pulses) {
+      const t0 = now + offset
+      const tAttack = t0 + 0.065
+      const tSustainEnd = t0 + dur
+      const tEnd = tSustainEnd + 0.38
+
+      // 号角低通共鸣腔（模拟车头外部风笛传入双层隔音车厢的浑厚铜管质感）
+      const hornBell = ctx.createBiquadFilter()
+      hornBell.type = 'lowpass'
+      hornBell.frequency.setValueAtTime(980, t0)
+      hornBell.frequency.linearRampToValueAtTime(1420, tAttack)
+      hornBell.frequency.exponentialRampToValueAtTime(780, tEnd)
+      hornBell.Q.value = 1.25
+
+      const env = ctx.createGain()
+      env.gain.setValueAtTime(0.0008, t0)
+      env.gain.linearRampToValueAtTime(0.22, tAttack)
+      env.gain.setValueAtTime(0.2, tSustainEnd)
+      env.gain.exponentialRampToValueAtTime(0.0008, tEnd)
+
+      hornBell.connect(env)
+      env.connect(this.masterGain)
+
+      const partials: [OscillatorType, number, number][] = [
+        ['sawtooth', 369.99, 0.52], // F#4 主低音号筒
+        ['sawtooth', 440.0, 0.46], // A4 主高音号筒
+        ['triangle', 554.37, 0.18], // C#5 谐波厚重感
+        ['sine', 185.0, 0.24], // 胸腔低频共鸣基音
+      ]
+      for (const [type, freq, weight] of partials) {
+        const osc = ctx.createOscillator()
+        osc.type = type
+        // 气压冲入号筒时的微妙音高上扬
+        osc.frequency.setValueAtTime(freq * 0.985, t0)
+        osc.frequency.linearRampToValueAtTime(freq, tAttack)
+        const pg = ctx.createGain()
+        pg.gain.value = weight
+        osc.connect(pg)
+        pg.connect(hornBell)
+        osc.start(t0)
+        osc.stop(tEnd + 0.04)
+      }
+
+      // 压缩空气阀门喷气质感
+      if (this.noiseBuffer) {
+        const air = ctx.createBufferSource()
+        air.buffer = this.noiseBuffer
+        air.loop = true
+        const airBp = ctx.createBiquadFilter()
+        airBp.type = 'bandpass'
+        airBp.frequency.value = 920
+        airBp.Q.value = 1.8
+        const airG = ctx.createGain()
+        airG.gain.value = 0.075
+        air.connect(airBp)
+        airBp.connect(airG)
+        airG.connect(hornBell)
+        air.start(t0)
+        air.stop(tEnd + 0.02)
+      }
     }
   }
 

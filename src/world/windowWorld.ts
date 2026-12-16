@@ -319,24 +319,78 @@ function townLightsTexture(scale: number): CanvasTexture {
   return tex(c, 2, 1)
 }
 
-/** 现代高铁箱梁无砟轨道底座纹理（水泥板分缝 + 枕木块 + 碎石边带） */
+/** 现代高铁双块式无砟轨道与预应力混凝土枕木高精纹理（U 沿横断面 3.4m，V 沿线路纵向循环 64 次 = 8.75m/段 × 14 根枕木 = 0.625m 真实轨枕间距） */
 function trackbedTexture(scale: number): CanvasTexture {
   const w = Math.max(128, Math.round(256 * scale))
-  const h = Math.max(64, Math.round(128 * scale))
+  const h = Math.max(256, Math.round(512 * scale))
   const { c, ctx } = canvas2d(w, h)
-  ctx.fillStyle = '#8b8d90'
+
+  // 1. 两侧道床碎石路肩与混凝土底座板底色
+  ctx.fillStyle = '#63676e'
   ctx.fillRect(0, 0, w, h)
-  // CRTS-III 无砟轨道混凝土底座板与轨枕双块
-  ctx.fillStyle = '#9fa2a6'
-  ctx.fillRect(0, h * 0.16, w, h * 0.68)
-  ctx.fillStyle = '#686b70'
-  const sleepers = 16
-  const sw = w / sleepers
-  for (let i = 0; i < sleepers; i++) {
-    ctx.fillRect(i * sw + sw * 0.25, h * 0.22, sw * 0.45, h * 0.18)
-    ctx.fillRect(i * sw + sw * 0.25, h * 0.6, sw * 0.45, h * 0.18)
+  for (let i = 0; i < 320; i++) {
+    const gx = (i * 47.3) % w
+    if (gx > w * 0.12 && gx < w * 0.88) continue
+    const gy = (i * 83.1) % h
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(210,214,220,0.25)' : 'rgba(34,38,44,0.32)'
+    ctx.fillRect(gx, gy, 2.5, 2.5)
   }
-  return tex(c, 18, 1)
+
+  // CRTS-III 轨道混凝土承轨底座板 + 中央纵向排水凹槽
+  ctx.fillStyle = '#92969d'
+  ctx.fillRect(w * 0.11, 0, w * 0.78, h)
+  ctx.fillStyle = '#7c8087'
+  ctx.fillRect(w * 0.44, 0, w * 0.12, h)
+
+  // 每 7 根枕木一道底座板横向伸缩假缝（CA 砂浆沥青封缝）
+  ctx.fillStyle = '#454950'
+  ctx.fillRect(w * 0.11, 0, w * 0.78, Math.max(2, h * 0.008))
+  ctx.fillRect(w * 0.11, h * 0.5, w * 0.78, Math.max(2, h * 0.008))
+
+  // 2. 14 根预应力混凝土枕木 + 轨下黑色橡胶减振垫 + 铁垫板肩座 + 银亮弹条扣件
+  const sleepers = 14
+  const pitch = h / sleepers
+  const railLeftX = w * (0.5 - 0.72 / 3.4) // x = -0.72m 对应 U
+  const railRightX = w * (0.5 + 0.72 / 3.4) // x = +0.72m 对应 U
+
+  for (let i = 0; i < sleepers; i++) {
+    const y0 = i * pitch + pitch * 0.2
+    const sh = pitch * 0.56
+
+    // 枕木底部投影 AO
+    ctx.fillStyle = 'rgba(34, 38, 44, 0.55)'
+    ctx.fillRect(w * 0.135, y0 + sh, w * 0.73, pitch * 0.12)
+
+    // 预应力混凝土横枕梁（两端宽翼 + 中部细腰双块式造型）
+    ctx.fillStyle = '#b8bcc3'
+    ctx.fillRect(w * 0.14, y0, w * 0.29, sh)
+    ctx.fillRect(w * 0.57, y0, w * 0.29, sh)
+    ctx.fillStyle = '#a3a8b0'
+    ctx.fillRect(w * 0.41, y0 + sh * 0.14, w * 0.18, sh * 0.72)
+
+    // 枕木顶面迎光倒角亮线
+    ctx.fillStyle = 'rgba(244, 247, 252, 0.52)'
+    ctx.fillRect(w * 0.14, y0, w * 0.72, Math.max(1.5, sh * 0.14))
+
+    // 左右钢轨下方的橡胶垫板、铸铁扣件底座与对称 ω 型弹条螺栓
+    for (const rx of [railLeftX, railRightX]) {
+      // 黑色轨下橡胶垫板
+      ctx.fillStyle = '#1c2026'
+      ctx.fillRect(rx - w * 0.036, y0 + sh * 0.06, w * 0.072, sh * 0.88)
+      // 左右铸铁轨肩与弹条卡扣
+      ctx.fillStyle = '#3c434e'
+      ctx.fillRect(rx - w * 0.066, y0 + sh * 0.16, w * 0.03, sh * 0.68)
+      ctx.fillRect(rx + w * 0.036, y0 + sh * 0.16, w * 0.03, sh * 0.68)
+      // 银色高光紧固螺栓帽
+      ctx.fillStyle = '#d5dde8'
+      ctx.fillRect(rx - w * 0.056, y0 + sh * 0.34, w * 0.014, sh * 0.32)
+      ctx.fillRect(rx + w * 0.042, y0 + sh * 0.34, w * 0.014, sh * 0.32)
+    }
+  }
+
+  const t = tex(c, 1, 64)
+  t.anisotropy = 8
+  return t
 }
 
 /** 隧道混凝土管片衬砌 + 应急照明连续灯带 */
@@ -446,6 +500,8 @@ export class WindowWorld {
   passingTrainPulse = 0
   /** 到站提示单帧脉冲（供音效合成“叮咚”报站音） */
   stationChimePulse = false
+  /** 出站发车风笛单帧脉冲 */
+  departHornPulse = false
 
   private stationIdx = 0
   private legDurationSec = 78
@@ -489,6 +545,7 @@ export class WindowWorld {
   private townMat: MeshBasicMaterial
   private townMesh: Mesh
 
+  private sleeperMesh: InstancedMesh
   private poleMesh: InstancedMesh
   private pierMesh: InstancedMesh
   private bridgeMesh: InstancedMesh
@@ -547,20 +604,20 @@ export class WindowWorld {
     dome.renderOrder = -2
     this.group.add(dome)
 
-    // ---- 2. 双线高架箱梁护栏 + 本线/邻线无砟轨道板 + 连续钢轨（兼容司机室正前方双轨高速视野）----
+    // ---- 2. 双线高架箱梁护栏 + 通信电缆槽 + 本线/邻线无砟轨道底座 + 3D 立体混凝土枕木 + 双层工字钢轨 ----
     const trackTex = trackbedTexture(textureScale)
     this.disposables.push(trackTex)
     this.trackMat = new MeshBasicMaterial({ map: trackTex })
     this.disposables.push(this.trackMat)
-    // 左侧并行二线高铁无砟轨道面（x = -4.15）+ 本线无砟轨道面（x = 0，司机室正前方可见）
+    // 左侧并行二线高铁无砟轨道面（中心 x = -4.15）+ 本线无砟轨道面（中心 x = 0，与 ±0.72 钢轨严丝合缝对齐）
     const trackSlabGeo = mergeBufferGeometries([
-      new PlaneGeometry(3.6, 560).rotateX(-Math.PI / 2).translate(-4.15, -0.88, 0),
-      new PlaneGeometry(3.6, 560).rotateX(-Math.PI / 2).translate(0.4, -0.88, 0),
+      new PlaneGeometry(3.4, 560).rotateX(-Math.PI / 2).translate(-4.15, -0.905, 0),
+      new PlaneGeometry(3.4, 560).rotateX(-Math.PI / 2).translate(0, -0.905, 0),
     ])
     this.group.add(new Mesh(trackSlabGeo, this.trackMat))
 
-    // 高架箱梁、4 根亮银无缝长钢轨与 4 根接触网导线合并为单一顶点着色网格（省 2 Draw Calls）
-    this.viaductMat = new MeshStandardMaterial({ roughness: 0.58, metalness: 0.35, vertexColors: true })
+    // 高架箱梁、双侧电缆槽盖板、线间排水沟缘、双层工字钢轨（深灰轨腰轨底 + 银亮打磨轨头）与 4 根接触网导线合并为单批次
+    this.viaductMat = new MeshStandardMaterial({ roughness: 0.54, metalness: 0.38, vertexColors: true })
     this.disposables.push(this.viaductMat)
     const tintGeo = (g: BufferGeometry, r: number, gr: number, b: number): BufferGeometry => {
       const cnt = g.attributes.position!.count
@@ -573,20 +630,48 @@ export class WindowWorld {
       g.setAttribute('color', new BufferAttribute(arr, 3))
       return g
     }
-    const viaductAndRailGeo = mergeBufferGeometries([
-      tintGeo(new BoxGeometry(0.22, 0.42, 560).translate(2.75, -0.73, 0), 0.59, 0.6, 0.61),
-      tintGeo(new BoxGeometry(0.24, 0.42, 560).translate(-6.35, -0.73, 0), 0.59, 0.6, 0.61),
+    const railParts: BufferGeometry[] = [
+      // 高架桥两侧混凝土防撞挡墙与通信信号电缆槽盖板
+      tintGeo(new BoxGeometry(0.22, 0.44, 560).translate(2.75, -0.72, 0), 0.6, 0.61, 0.63),
+      tintGeo(new BoxGeometry(0.24, 0.44, 560).translate(-6.35, -0.72, 0), 0.6, 0.61, 0.63),
+      tintGeo(new BoxGeometry(0.68, 0.14, 560).translate(2.26, -0.88, 0), 0.68, 0.7, 0.72),
+      tintGeo(new BoxGeometry(0.68, 0.14, 560).translate(-5.86, -0.88, 0), 0.68, 0.7, 0.72),
+      // 双线中央线间排水沟混凝土缘石
+      tintGeo(new BoxGeometry(0.46, 0.11, 560).translate(-2.075, -0.895, 0), 0.64, 0.66, 0.68),
+      // 高架预应力箱梁主梁体
       tintGeo(new BoxGeometry(9.3, 1.35, 560).translate(-1.8, -1.62, 0), 0.54, 0.55, 0.57),
-      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(-3.43, -0.81, 0), 0.84, 0.88, 0.92),
-      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(-4.87, -0.81, 0), 0.84, 0.88, 0.92),
-      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(-0.72, -0.81, 0), 0.84, 0.88, 0.92),
-      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(0.72, -0.81, 0), 0.84, 0.88, 0.92),
+      // 4 根接触网承力索与接触线
       tintGeo(new BoxGeometry(0.018, 0.018, 460).translate(0.1, 4.42, 0), 0.24, 0.26, 0.3),
       tintGeo(new BoxGeometry(0.016, 0.016, 460).translate(0.1, 5.12, 0), 0.24, 0.26, 0.3),
       tintGeo(new BoxGeometry(0.018, 0.018, 460).translate(-4.15, 4.42, 0), 0.24, 0.26, 0.3),
       tintGeo(new BoxGeometry(0.016, 0.016, 460).translate(-4.15, 5.12, 0), 0.24, 0.26, 0.3),
-    ])
-    this.group.add(new Mesh(viaductAndRailGeo, this.viaductMat))
+    ]
+    // 4 根百米定尺无缝钢轨（深铁灰轨底/轨腰 + 亮银车轮踏面抛光轨头）
+    for (const rx of [-4.87, -3.43, -0.72, 0.72]) {
+      railParts.push(
+        tintGeo(new BoxGeometry(0.14, 0.048, 560).translate(rx, -0.835, 0), 0.28, 0.3, 0.34),
+        tintGeo(new BoxGeometry(0.074, 0.092, 560).translate(rx, -0.775, 0), 0.88, 0.91, 0.96),
+      )
+    }
+    this.group.add(new Mesh(mergeBufferGeometries(railParts), this.viaductMat))
+
+    // 3D 立体预应力混凝土枕木与扣件肩台分段池（每段 5.0m 含双线 16 根立体轨枕 = 0.625m 间距，18 段覆盖全列与车头前方 90m）
+    const sleeperParts: BufferGeometry[] = []
+    for (let s = 0; s < 8; s++) {
+      const dz = -2.1875 + s * 0.625
+      for (const trackX of [0, -4.15]) {
+        // 混凝土轨枕横梁（两端厚实承轨台）
+        sleeperParts.push(
+          tintGeo(new BoxGeometry(2.44, 0.082, 0.22).translate(trackX, -0.875, dz), 0.73, 0.75, 0.78),
+        )
+      }
+    }
+    const sleeperMat = new MeshStandardMaterial({ roughness: 0.86, metalness: 0.08, vertexColors: true })
+    this.disposables.push(sleeperMat)
+    this.sleeperMesh = new InstancedMesh(mergeBufferGeometries(sleeperParts), sleeperMat, 18)
+    this.sleeperMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.sleeperMesh.frustumCulled = false
+    this.group.add(this.sleeperMesh)
 
     // ---- 3. 连续闭合大地平面（延展至 960m 直抵远山脚下）+ 宽阔江河水面 + 日落/夜色波光反光带 ----
     const terrTex = richTerrainTexture(textureScale)
@@ -1184,6 +1269,8 @@ export class WindowWorld {
   /** 画质档变化时按档位分级实例化数量（Phase D1：mid 档减半远景实例数，low 档关闭 3D 散景）。 */
   setLayers(n: 1 | 2 | 3): void {
     this.layers = n
+    this.sleeperMesh.visible = n >= 2
+    this.sleeperMesh.count = n === 1 ? 0 : n === 2 ? 14 : 18
     this.hillsMesh.visible = n >= 2
     this.buildingMesh.visible = n >= 2
     this.treeMesh.visible = n >= 2
@@ -1329,8 +1416,9 @@ export class WindowWorld {
     this.skyTex.needsUpdate = true
   }
 
-  update(dt: number, ch: DayNightChannels): void {
+  update(dt: number, ch: DayNightChannels, focusZ = 0): void {
     this.stationChimePulse = false
+    this.departHornPulse = false
 
     // ---- 0. 天气平滑过渡（晴 / 多云 / 小雨）----
     const targetRain = this.weatherMode === 'rain' ? 1 : 0
@@ -1375,6 +1463,7 @@ export class WindowWorld {
         if (this.journeyTimer <= 0) {
           this.journeyPhase = 'departing'
           this.stationChimePulse = true
+          this.departHornPulse = true
         }
         break
       case 'departing':
@@ -1552,8 +1641,8 @@ export class WindowWorld {
 
     this.poleMesh.visible = T.amount < 0.92
 
-    // ---- 6. 多层视差纹理滚动 ----
-    if (this.trackMat.map) this.trackMat.map.offset.y = (this.scroll / 560) * 18
+    // ---- 6. 多层视差纹理滚动 + 3D 立体混凝土枕木分段滚动 ----
+    if (this.trackMat.map) this.trackMat.map.offset.y = -(this.scroll / 560) * 64
     if (this.terrainMat.map) this.terrainMat.map.offset.y = (this.scroll / 960) * 2
     if (this.waterMat.map) {
       this.waterMat.map.offset.y = (this.scroll / 960) * 3
@@ -1562,6 +1651,22 @@ export class WindowWorld {
     if (this.mountainMat.map) this.mountainMat.map.offset.x = (this.scroll * 0.000085) % 1
     if (this.townMat.map) this.townMat.map.offset.x = (this.scroll * 0.00022) % 1
     if (this.tunnelMat.map) this.tunnelMat.map.offset.x = -(this.scroll / 210) * 9
+
+    const slCount = this.sleeperMesh.count
+    this.sleeperMesh.visible = slCount > 0
+    if (slCount > 0) {
+      const chunkLen = 5.0
+      const slSpan = slCount * chunkLen
+      // 按 5.0m 周期整倍数锚定在玩家所在车厢及车头前方视野，跨车厢走动零跳变且司机室前窗享有 45m+ 3D 立体轨枕纵深
+      const baseZ = Math.floor((focusZ - 18) / chunkLen) * chunkLen
+      this.quatTmp.identity()
+      for (let k = 0; k < slCount; k++) {
+        const z = baseZ + wrap(k * chunkLen - this.scroll - baseZ, slSpan)
+        this.mTmp.compose(this.posTmp.set(0, 0, z), this.quatTmp, this.scaleOne)
+        this.sleeperMesh.setMatrixAt(k, this.mTmp)
+      }
+      this.sleeperMesh.instanceMatrix.needsUpdate = true
+    }
 
     // ---- 7. 接触网电杆 & 高架桥墩循环滚动 ----
     let idx = 0

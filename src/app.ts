@@ -28,6 +28,7 @@ import {
   DriverCab,
   type BusinessSeatRef,
   type CarChunk,
+  type CustomCarSeatRef,
 } from './world/consist'
 import { BIOME_LABELS, WEATHER_LABELS, WindowWorld } from './world/windowWorld'
 import { Hud, type JumpPoint } from './ui/hud'
@@ -221,7 +222,18 @@ export async function bootApp(): Promise<void> {
   dayNight.autoCycle = true // 默认开启舒缓的 24h 时间连续演化
   dayNight.setHour(15.6) // 从午后暖阳出发，约 30 秒即可迎来震撼的金色夕阳与晚霞！
 
-  const sound = new Soundscape()
+  const sound = new Soundscape(true)
+  const unlockAudio = (): void => sound.unlockFromGesture()
+  window.addEventListener('pointerdown', unlockAudio, { passive: true })
+  window.addEventListener('touchstart', unlockAudio, { passive: true })
+  window.addEventListener('keydown', (e) => {
+    sound.unlockFromGesture()
+    if (e.code === 'KeyH' && !e.repeat) {
+      if (!sound.enabled) sound.setEnabled(true)
+      sound.playHorn(true)
+      hud.toast('呜—— 已拉响复兴号双音风笛', 1600)
+    }
+  })
 
   let resumeTipEl: HTMLElement | null = null
   let touchControlsRef: TouchControls | null = null
@@ -265,6 +277,39 @@ export async function bootApp(): Promise<void> {
     return `已入座 ${s.label} · 单指滑屏环顾，下方可切换三档躺姿`
   }
 
+  const sitAtCustomSeat = (s: CustomCarSeatRef, baseIndex: number, suffix: string): string => {
+    player.sitInSeat(
+      {
+        index: baseIndex + s.index,
+        label: s.label,
+        x: s.x,
+        z: s.z,
+        windowSide: s.windowSide,
+        aisleX: s.aisleX,
+        standZ: s.standZ,
+        seatY: s.seatY,
+        seatZOffset: s.seatZOffset,
+        initialYaw: s.initialYaw,
+        initialPitch: s.initialPitch,
+        altYaw: s.altYaw,
+        altPitch: s.altPitch,
+      },
+      isPortraitViewport(),
+    )
+    touchControlsRef?.setSeated(true)
+    resumeTipEl?.classList.remove('show')
+    engine.scenicHold = true
+    engine.noteActivity()
+    return `已入座 ${s.label} · ${suffix}`
+  }
+
+  const triggerHorn = (): string => {
+    if (!sound.enabled) sound.setEnabled(true)
+    sound.playHorn(true)
+    engine.noteActivity()
+    return '呜—— 已拉响复兴号双音风笛'
+  }
+
   const hud = new Hud(touch, {
     onJump: (p: JumpPoint) => {
       player.teleport(p.x, p.z, p.yaw)
@@ -274,7 +319,12 @@ export async function bootApp(): Promise<void> {
       hud.toast(`已前往：${p.name}`)
     },
     onSitWindow: () => {
-      // 若玩家当前位于 04 车商务座或前方司机室（z >= 11.5），就近入座商务舱全景靠窗座，避免跨车厢拉回 05 车
+      // 01 车司机室：直接坐上中央主驾座椅掌舵
+      if (player.z >= 34.3 && driverCab.seats[0]) {
+        hud.toast(sitAtCustomSeat(driverCab.seats[0], 3000, '正对前窗双轨枕木，下方可一键拉响风笛'))
+        return
+      }
+      // 04 车商务座：就近入座商务舱全景靠窗座
       if (player.z >= 11.5 && businessCar.seats.length > 0) {
         let best = businessCar.seats[6] ?? businessCar.seats[0]!
         let bestDist = Infinity
@@ -289,7 +339,21 @@ export async function bootApp(): Promise<void> {
         hud.toast(sitAtBusinessSeat(best))
         return
       }
-      // 6 排 F 座（右侧黄金全景窗位，index = 5*5 + 4 = 29）
+      // 06 车餐车：就近入座观景吧台座或软包卡座
+      if (player.z <= -11.5 && cafeCar.seats.length > 0) {
+        let best = cafeCar.seats[4] ?? cafeCar.seats[0]!
+        let bestDist = Infinity
+        for (const s of cafeCar.seats) {
+          const d = Math.abs(s.z - player.z)
+          if (d < bestDist) {
+            bestDist = d
+            best = s
+          }
+        }
+        hud.toast(sitAtCustomSeat(best, 2000, '单指滑屏赏景，下方可一键点现磨咖啡'))
+        return
+      }
+      // 05 车二等座：6 排 F 座（右侧黄金全景窗位，index = 5*5 + 4 = 29）
       const fav = seats.seats[29] ?? seats.seats[0]
       if (fav) hud.toast(sitAtSeat(fav))
     },
@@ -304,10 +368,31 @@ export async function bootApp(): Promise<void> {
     onToggleSeatView: () => {
       const mode = player.toggleSeatedView(isPortraitViewport())
       engine.noteActivity()
-      hud.toast(mode === 'window' ? '视角已转向全景车窗' : '视角已回正前方客室', 1400)
+      const isCab = (player.seated?.index ?? 0) >= 3000
+      hud.toast(
+        mode === 'window'
+          ? isCab
+            ? '视角已转向侧观察窗与并行轨道'
+            : '视角已转向全景车窗'
+          : isCab
+            ? '视角已回正前方双轨与三联仪表台'
+            : '视角已回正前方客室',
+        1400,
+      )
     },
     onSeatFeature: () => {
       if (!player.seated) return
+      if (player.seated.index >= 3000) {
+        hud.toast(triggerHorn(), 1600)
+        return
+      }
+      if (player.seated.index >= 2000) {
+        const msg = cafeCar.pressCoffee()
+        if (cafeCar.coffeeMachine.state === 'dispensing') sound.playBoilerPour()
+        engine.noteActivity()
+        hud.toast(msg, 1800)
+        return
+      }
       if (player.seated.index >= 1000) {
         const bs = businessCar.seats[player.seated.index - 1000]
         if (!bs) return
@@ -378,6 +463,9 @@ export async function bootApp(): Promise<void> {
       engine.noteActivity()
       hud.toast(on ? '车厢环境音效：已开启' : '车厢环境音效：已静音')
     },
+    onHorn: () => {
+      hud.toast(triggerHorn(), 1600)
+    },
     onQuality: (q) => {
       qualityMode = q
       const t = q === 'auto' ? detectTier(collectSignals()) : q
@@ -407,7 +495,7 @@ export async function bootApp(): Promise<void> {
 
   const picker = new Picker(camera, canvas)
 
-  // ---- 交互注册（全列座椅/转椅脚踏/行李架/遮阳帘/阅读灯/电茶炉/卫生间/商务座/咖啡机/感应门）----
+  // ---- 交互注册（全列座椅/转椅脚踏/行李架/遮阳帘/阅读灯/电茶炉/卫生间/商务座/餐车座位/咖啡机/司机室主副驾与风笛/感应门）----
   const seatMeshes = seats.pickMeshes
   picker.register(seatMeshes.cushion, {
     label: (i) => {
@@ -586,7 +674,7 @@ export async function bootApp(): Promise<void> {
     setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'pod', on),
   })
 
-  // 06 车餐车吧台意式咖啡机交互
+  // 06 车餐车吧台：意式咖啡机 + 6 把可入座高脚凳 + 8 个可入座软包卡座
   picker.register(cafeCar.coffeeMeshRef, {
     label: () => '吧台意式咖啡机（点击萃取现磨咖啡）',
     onInteract: () => {
@@ -594,6 +682,54 @@ export async function bootApp(): Promise<void> {
       if (cafeCar.coffeeMachine.state === 'dispensing') sound.playBoilerPour()
       return msg
     },
+  })
+  const cafePick = cafeCar.pickMeshes
+  for (const part of ['stools', 'booths'] as const) {
+    const mesh = part === 'stools' ? cafePick.stools : cafePick.booths
+    picker.register(mesh, {
+      label: (i) => {
+        const s = cafeCar.seatByPart(part, i ?? 0)
+        if (!s) return '餐车座位'
+        if (player.seated?.index === 2000 + s.index) return `${s.label}（点击起身）`
+        return `${s.label}（点击入座）`
+      },
+      onInteract: (i) => {
+        const s = cafeCar.seatByPart(part, i ?? 0)
+        if (!s) return
+        if (player.seated?.index === 2000 + s.index) {
+          player.standUp()
+          engine.scenicHold = false
+          return '已起身返回餐车过道'
+        }
+        return sitAtCustomSeat(s, 2000, '单指滑屏赏景，下方可一键点现磨咖啡')
+      },
+      setHighlight: (i, on) => cafeCar.setHighlight(part, i ?? 0, on),
+    })
+  }
+
+  // 01 车司机室：主驾/添乘副驾气囊座椅入座 + 驾驶台金色风笛鸣笛按钮
+  picker.register(driverCab.seatsMeshRef, {
+    label: (i) => {
+      const s = driverCab.seats[i ?? 0]
+      if (!s) return '司机室座椅'
+      if (player.seated?.index === 3000 + s.index) return `${s.label}（点击起身）`
+      return `${s.label}（点击入座掌舵）`
+    },
+    onInteract: (i) => {
+      const s = driverCab.seats[i ?? 0]
+      if (!s) return
+      if (player.seated?.index === 3000 + s.index) {
+        player.standUp()
+        engine.scenicHold = false
+        return '已从驾驶席起身'
+      }
+      return sitAtCustomSeat(s, 3000, '正对前窗双轨枕木，下方可一键拉响风笛')
+    },
+    setHighlight: (i, on) => driverCab.setHighlight(i ?? 0, on),
+  })
+  picker.register(driverCab.hornMeshRef, {
+    label: () => '复兴号双音风笛操纵钮（点击鸣笛）',
+    onInteract: () => triggerHorn(),
   })
 
   // ---- 输入 ----
@@ -817,12 +953,12 @@ export async function bootApp(): Promise<void> {
     player.move({ forward, strafe, run, lift }, dt, world)
     engine.scenicHold = player.seated !== null
 
-    // 自身座椅后仰进度（兼容二等座与商务座）
+    // 自身座椅后仰进度（兼容二等座与商务座；餐车与司机室固定靠背为 0）
     let ownRecline = 0
     if (player.seated) {
-      if (player.seated.index >= 1000) {
+      if (player.seated.index >= 1000 && player.seated.index < 2000) {
         ownRecline = businessCar.seats[player.seated.index - 1000]?.machine.progress ?? 0
-      } else {
+      } else if (player.seated.index < 1000) {
         ownRecline = seats.seats[player.seated.index]?.back.progress ?? 0
       }
     }
@@ -854,7 +990,7 @@ export async function bootApp(): Promise<void> {
     const cafeAnim = cafeCar.chunk.group.visible ? cafeCar.update(dt) : false
     dayNight.update(dt)
     const ch = dayNight.sample()
-    windowWorld.update(dt, ch)
+    windowWorld.update(dt, ch, player.z)
     if (driverCab.chunk.group.visible) {
       driverCab.updateDashboard(windowWorld.speedKmh, windowWorld.nextStation)
     }
@@ -940,13 +1076,15 @@ export async function bootApp(): Promise<void> {
       camera.position.x += (Math.sin(swayT * 1.18) * 0.0034 + windowWorld.passingTrainPulse * Math.sin(swayT * 14) * 0.0022) * swayAmp
     }
 
-    // ---- WebAudio 合成声景同步（含小雨敲窗声）----
+    // ---- WebAudio 合成声景同步（含小雨敲窗声与双音风笛自动鸣响）----
     sound.update(
       windowWorld.speedKmh,
       T,
       windowWorld.passingTrainPulse,
       windowWorld.stationChimePulse,
       windowWorld.rainAmount,
+      dt,
+      windowWorld.departHornPulse,
     )
 
     // ---- 桌面悬停提示（节流：支持 Pointer Lock 中心准星与沙盒光标坐标双模式）----
@@ -972,7 +1110,11 @@ export async function bootApp(): Promise<void> {
     touchControls.setSeated(player.seated !== null)
     let seatFeatureLabel: string | null = null
     if (player.seated) {
-      if (player.seated.index >= 1000) {
+      if (player.seated.index >= 3000) {
+        seatFeatureLabel = '拉响风笛'
+      } else if (player.seated.index >= 2000) {
+        seatFeatureLabel = '点杯咖啡'
+      } else if (player.seated.index >= 1000) {
         const bs = businessCar.seats[player.seated.index - 1000]
         const stageShort = bs?.machine.stage === 2 ? '全平' : bs?.machine.stageLabel ?? '坐姿'
         seatFeatureLabel = `躺姿:${stageShort}`

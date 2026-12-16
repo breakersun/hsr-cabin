@@ -29,6 +29,18 @@ export interface SeatPose {
   windowSide: -1 | 0 | 1
   /** 该车厢对应的安全过道中心 X（缺省 0.14 为 05 车二等座 3+2 过道，04 车商务座 1+2 过道为 -0.27） */
   aisleX?: number
+  /** 起身安全落点 Z（缺省等于座位 z；餐车卡座与司机室座椅用于避开餐桌/操纵台碰撞盒） */
+  standZ?: number
+  /** 落座眼高（缺省 1.13m；吧台高脚凳与司机室气囊减震高座可定制更高视点） */
+  seatY?: number
+  /** 落座眼位相对座位中心 Z 偏移（缺省 -0.04） */
+  seatZOffset?: number
+  /** 可选定制初始落座朝向 yaw/pitch（司机室直视前窗双轨、餐车反向卡座面向餐桌等） */
+  initialYaw?: number
+  initialPitch?: number
+  /** 可选「看窗外 / 切视角」交替朝向 */
+  altYaw?: number
+  altPitch?: number
 }
 
 export class Player {
@@ -69,10 +81,17 @@ export class Player {
   /** 点击坐垫入座：平滑过渡到座位乘客眼位，始终按目标座位刷新该排安全过道落点（含座位间直接换座/跨车厢换座）。 */
   sitInSeat(pose: SeatPose, portrait = false): void {
     if (this.freeFly) this.freeFly = false
-    this.aisleReturn = { x: pose.aisleX ?? 0.14, z: pose.z }
+    this.aisleReturn = { x: pose.aisleX ?? 0.14, z: pose.standZ ?? pose.z }
     this.seated = pose
     this.seatTransitioning = true
-    this.targetPos = { x: pose.x, y: 1.13, z: pose.z - 0.04 }
+    const seatY = pose.seatY ?? 1.13
+    const seatZOff = pose.seatZOffset ?? -0.04
+    this.targetPos = { x: pose.x, y: seatY, z: pose.z + seatZOff }
+    if (pose.initialYaw !== undefined) {
+      this.yaw = pose.initialYaw
+      this.pitch = pose.initialPitch ?? (portrait ? -0.05 : -0.04)
+      return
+    }
     // 落座时默认面向车头并微偏朝向身旁车窗；竖屏水平视野较窄，偏转角加大至 0.56 rad 让车窗山水立刻映入眼帘
     const side = pose.windowSide !== 0 ? pose.windowSide : pose.x < 0 ? -1 : 1
     const yawBias = pose.windowSide !== 0 ? (portrait ? 0.56 : 0.36) : portrait ? 0.32 : 0.18
@@ -80,9 +99,22 @@ export class Player {
     this.pitch = portrait ? -0.05 : -0.03
   }
 
-  /** 入座状态下在「侧看全景车窗」与「正看前排桌板/客室」之间一键切换（移动端竖屏极高频操作）。 */
+  /** 入座状态下在「侧看全景车窗」与「正看前排桌板/客室/驾驶台」之间一键切换（移动端竖屏极高频操作）。 */
   toggleSeatedView(portrait = false): 'window' | 'cabin' {
     if (!this.seated) return 'cabin'
+    if (this.seated.altYaw !== undefined && this.seated.initialYaw !== undefined) {
+      const diffToAlt = Math.abs(
+        Math.atan2(Math.sin(this.yaw - this.seated.altYaw), Math.cos(this.yaw - this.seated.altYaw)),
+      )
+      if (diffToAlt > 0.32) {
+        this.yaw = this.seated.altYaw
+        this.pitch = this.seated.altPitch ?? -0.03
+        return 'window'
+      }
+      this.yaw = this.seated.initialYaw
+      this.pitch = this.seated.initialPitch ?? -0.06
+      return 'cabin'
+    }
     const side = this.seated.windowSide !== 0 ? this.seated.windowSide : this.seated.x < 0 ? -1 : 1
     const winYaw = Math.PI - side * (portrait ? 1.02 : 0.86)
     const cabYaw = Math.PI - side * 0.16
@@ -114,8 +146,8 @@ export class Player {
     }
     if (this.seated) {
       this.targetPos.x = this.seated.x
-      this.targetPos.y = 1.13 - ownReclineProgress * 0.035
-      this.targetPos.z = this.seated.z - 0.04 - ownReclineProgress * 0.075
+      this.targetPos.y = (this.seated.seatY ?? 1.13) - ownReclineProgress * 0.035
+      this.targetPos.z = this.seated.z + (this.seated.seatZOffset ?? -0.04) - ownReclineProgress * 0.075
     }
     const k = Math.min(1, dt * 9.5)
     this.x += (this.targetPos.x - this.x) * k

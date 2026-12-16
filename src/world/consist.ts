@@ -734,13 +734,34 @@ export class BusinessCar {
   }
 }
 
-/** ===================== 06 车：餐车 / 吧台车（胡桃木吧台 + 意式咖啡机 + 餐食展示柜 + 站立观景台）===================== */
+export interface CustomCarSeatRef {
+  index: number
+  label: string
+  x: number
+  z: number
+  seatY: number
+  seatZOffset: number
+  aisleX: number
+  standZ: number
+  windowSide: -1 | 0 | 1
+  initialYaw: number
+  initialPitch: number
+  altYaw: number
+  altPitch: number
+}
+
+/** ===================== 06 车：餐车 / 吧台车（胡桃木吧台 + 意式咖啡机 + 可入座观景高脚凳 + 可入座软包卡座）===================== */
 export class CafeCar {
   readonly chunk: CarChunk
   readonly coffeeMachine = new BoilerMachine(2.0)
+  readonly seats: CustomCarSeatRef[] = []
   private coffeeMesh: Mesh
   private coffeeCup: Mesh
   private coffeeLedMat: MeshStandardMaterial
+  private stoolsMesh: InstancedMesh
+  private boothSeatsMesh: InstancedMesh
+  private highlightColor = new Color(1.45, 1.28, 0.92)
+  private normalColor = new Color(1, 1, 1)
   private disposables: { dispose(): void }[] = []
 
   constructor(mats: MaterialLibrary) {
@@ -806,7 +827,7 @@ export class CafeCar {
     this.coffeeCup.visible = false
     shell.group.add(this.coffeeMesh, led, this.coffeeCup)
 
-    // 3. 右侧靠窗站立观景就餐高台 + 吧台高脚凳（InstancedMesh）
+    // 3. 右侧靠窗观景就餐吧台 + 6 把可入座皮质吧台高脚凳（带低腰托与金属脚踏圈）
     woodGeos.push(
       boxSpecToGeo({ w: 0.46, h: 0.05, d: 6.2, x: 1.38, y: 1.04, z: -20.6, r: 0.016 }),
     )
@@ -817,43 +838,136 @@ export class CafeCar {
     )
     shell.colliders.push(makeAabb(1.38, 0.6, -20.6, 0.28, 0.6, 3.15))
 
+    const cafeSeatMat = new MeshStandardMaterial({
+      color: 0x6b422b,
+      roughness: 0.44,
+      metalness: 0.08,
+      vertexColors: true,
+    })
+    this.disposables.push(cafeSeatMat)
+
     const stoolGeo = mergeBufferGeometries([
-      cylSpecToGeo({ rt: 0.17, rb: 0.17, h: 0.06, x: 0, y: 0.72, z: 0, segs: 10 }),
-      cylSpecToGeo({ rt: 0.028, rb: 0.028, h: 0.7, x: 0, y: 0.35, z: 0, segs: 8 }),
-      cylSpecToGeo({ rt: 0.16, rb: 0.18, h: 0.025, x: 0, y: 0.015, z: 0, segs: 10 }),
+      cylSpecToGeo({ rt: 0.18, rb: 0.17, h: 0.075, x: 0, y: 0.72, z: 0, segs: 12, tint: [1.05, 0.98, 0.92] }),
+      boxSpecToGeo({ w: 0.28, h: 0.14, d: 0.055, x: 0, y: 0.82, z: -0.14, r: 0.02, tint: [0.95, 0.88, 0.82] }),
+      cylSpecToGeo({ rt: 0.13, rb: 0.13, h: 0.02, x: 0, y: 0.28, z: 0, segs: 10, tint: [1.35, 1.4, 1.48] }),
+      cylSpecToGeo({ rt: 0.028, rb: 0.028, h: 0.69, x: 0, y: 0.35, z: 0, segs: 8, tint: [0.55, 0.58, 0.64] }),
+      cylSpecToGeo({ rt: 0.16, rb: 0.19, h: 0.025, x: 0, y: 0.015, z: 0, segs: 10, tint: [0.5, 0.53, 0.58] }),
     ])
-    const stoolPositions: [number, number][] = [
-      [-0.42, -18.4],
-      [-0.42, -19.6],
-      [-0.42, -20.8],
-      [-0.42, -22.0],
-      [0.95, -19.2],
-      [0.95, -21.8],
+    const stoolDefs: { x: number; z: number; ry: number; label: string; isWindowBar: boolean }[] = [
+      { x: -0.42, z: -18.4, ry: -Math.PI / 2, label: '餐车吧台1号座', isWindowBar: false },
+      { x: -0.42, z: -19.6, ry: -Math.PI / 2, label: '餐车吧台2号座', isWindowBar: false },
+      { x: -0.42, z: -20.8, ry: -Math.PI / 2, label: '餐车吧台3号座', isWindowBar: false },
+      { x: -0.42, z: -22.0, ry: -Math.PI / 2, label: '餐车吧台4号座', isWindowBar: false },
+      { x: 0.95, z: -19.2, ry: Math.PI / 2, label: '餐车观景吧台1号座', isWindowBar: true },
+      { x: 0.95, z: -21.8, ry: Math.PI / 2, label: '餐车观景吧台2号座', isWindowBar: true },
     ]
-    const stools = new InstancedMesh(stoolGeo, mats.darkPanel, stoolPositions.length)
+    this.stoolsMesh = new InstancedMesh(stoolGeo, cafeSeatMat, stoolDefs.length)
     const m = new Matrix4()
     const q = new Quaternion()
     const p = new Vector3()
     const s = new Vector3(1, 1, 1)
-    stoolPositions.forEach(([sx, sz], i) => {
-      m.compose(p.set(sx, 0, sz), q, s)
-      stools.setMatrixAt(i, m)
+    const axisY = new Vector3(0, 1, 0)
+    stoolDefs.forEach((st, i) => {
+      q.setFromAxisAngle(axisY, st.ry)
+      m.compose(p.set(st.x, 0, st.z), q, s)
+      this.stoolsMesh.setMatrixAt(i, m)
+      this.stoolsMesh.setColorAt(i, this.normalColor)
+      this.seats.push({
+        index: i,
+        label: st.label,
+        x: st.x,
+        z: st.z,
+        seatY: 1.24,
+        seatZOffset: 0,
+        aisleX: 0.24,
+        standZ: st.z,
+        windowSide: 1,
+        initialYaw: st.isWindowBar ? -Math.PI * 0.62 : Math.PI * 0.56,
+        initialPitch: -0.05,
+        altYaw: st.isWindowBar ? Math.PI * 0.52 : -Math.PI * 0.62,
+        altPitch: -0.04,
+      })
     })
-    stools.instanceMatrix.needsUpdate = true
+    this.stoolsMesh.instanceMatrix.needsUpdate = true
+    if (this.stoolsMesh.instanceColor) this.stoolsMesh.instanceColor.needsUpdate = true
 
-    // 4. 餐车后段双侧 4 组卡座餐桌（z = -27.5, -30.8）
-    for (const tz of [-27.4, -30.8]) {
+    // 4. 餐车后段双侧 4 组软包高靠背卡座餐桌（共 8 个可入座卡座，z = -27.4, -30.8）
+    const boothBenchGeo = mergeBufferGeometries([
+      // 底座箱体
+      boxSpecToGeo({ w: 0.86, h: 0.32, d: 0.44, x: 0, y: 0.16, z: 0, aoBottom: 0.62, tint: [0.36, 0.38, 0.44] }),
+      // 加厚真皮软包坐垫
+      boxSpecToGeo({ w: 0.88, h: 0.12, d: 0.48, x: 0, y: 0.38, z: 0.02, r: 0.03, tint: [1.04, 0.96, 0.9] }),
+      // 高靠背菱格软包与顶部胡桃木压顶条
+      boxSpecToGeo({ w: 0.88, h: 0.58, d: 0.11, x: 0, y: 0.71, z: -0.18, r: 0.025, tint: [0.96, 0.88, 0.82] }),
+      boxSpecToGeo({ w: 0.9, h: 0.045, d: 0.13, x: 0, y: 1.02, z: -0.18, tint: [0.56, 0.38, 0.24] }),
+    ])
+    const boothSpecs: { x: number; z: number; ry: number; tableZ: number; side: -1 | 1; facingFwd: boolean; label: string }[] = []
+    const tableZs = [-27.4, -30.8]
+    tableZs.forEach((tz, ti) => {
       for (const side of [-1, 1] as const) {
         const tx = side * 1.12
-        woodGeos.push(boxSpecToGeo({ w: 0.88, h: 0.045, d: 0.78, x: tx, y: 0.75, z: tz, r: 0.018 }))
-        metalGeos.push(cylSpecToGeo({ rt: 0.04, rb: 0.05, h: 0.74, x: tx, y: 0.37, z: tz, segs: 8 }))
-        darkGeos.push(
-          boxSpecToGeo({ w: 0.84, h: 0.42, d: 0.42, x: tx, y: 0.24, z: tz - 0.66, r: 0.02 }),
-          boxSpecToGeo({ w: 0.84, h: 0.42, d: 0.42, x: tx, y: 0.24, z: tz + 0.66, r: 0.02 }),
+        const sideName = side === -1 ? '左' : '右'
+        woodGeos.push(boxSpecToGeo({ w: 0.9, h: 0.046, d: 0.76, x: tx, y: 0.74, z: tz, r: 0.018 }))
+        metalGeos.push(
+          cylSpecToGeo({ rt: 0.04, rb: 0.05, h: 0.72, x: tx, y: 0.36, z: tz, segs: 8 }),
+          boxSpecToGeo({ w: 0.38, h: 0.02, d: 0.38, x: tx, y: 0.01, z: tz }),
         )
-        shell.colliders.push(makeAabb(tx, 0.5, tz, 0.48, 0.5, 0.92))
+        // 餐桌白瓷餐盘与茶杯点缀
+        porcelainGeos.push(
+          cylSpecToGeo({ rt: 0.032, rb: 0.026, h: 0.085, x: tx + side * 0.2, y: 0.805, z: tz - 0.16, segs: 8 }),
+          cylSpecToGeo({ rt: 0.09, rb: 0.07, h: 0.018, x: tx - side * 0.12, y: 0.772, z: tz + 0.12, segs: 10 }),
+        )
+        shell.colliders.push(makeAabb(tx, 0.55, tz, 0.48, 0.55, 0.92))
+
+        boothSpecs.push(
+          {
+            x: tx,
+            z: tz - 0.62,
+            ry: 0, // 局部 +Z 朝向餐桌 (+Z)
+            tableZ: tz,
+            side,
+            facingFwd: true,
+            label: `餐车${ti + 1}排${sideName}卡座A`,
+          },
+          {
+            x: tx,
+            z: tz + 0.62,
+            ry: Math.PI, // 局部 +Z 旋转 180° 朝向餐桌 (-Z)
+            tableZ: tz,
+            side,
+            facingFwd: false,
+            label: `餐车${ti + 1}排${sideName}卡座B`,
+          },
+        )
       }
-    }
+    })
+
+    this.boothSeatsMesh = new InstancedMesh(boothBenchGeo, cafeSeatMat, boothSpecs.length)
+    boothSpecs.forEach((bs, bi) => {
+      q.setFromAxisAngle(axisY, bs.ry)
+      m.compose(p.set(bs.x, 0, bs.z), q, s)
+      this.boothSeatsMesh.setMatrixAt(bi, m)
+      this.boothSeatsMesh.setColorAt(bi, this.normalColor)
+
+      const seatIdx = stoolDefs.length + bi
+      this.seats.push({
+        index: seatIdx,
+        label: bs.label,
+        x: bs.x,
+        z: bs.z,
+        seatY: 1.15,
+        seatZOffset: bs.facingFwd ? 0.05 : -0.05,
+        aisleX: 0,
+        standZ: bs.tableZ,
+        windowSide: bs.side,
+        initialYaw: bs.facingFwd ? Math.PI + bs.side * 0.34 : -bs.side * 0.34,
+        initialPitch: -0.06,
+        altYaw: bs.facingFwd ? Math.PI + bs.side * 1.06 : -bs.side * 1.06,
+        altPitch: -0.03,
+      })
+    })
+    this.boothSeatsMesh.instanceMatrix.needsUpdate = true
+    if (this.boothSeatsMesh.instanceColor) this.boothSeatsMesh.instanceColor.needsUpdate = true
 
     const glassMesh = new Mesh(mergeBufferGeometries(glassGeos), mats.glass)
     glassMesh.renderOrder = 2
@@ -864,7 +978,8 @@ export class CafeCar {
       new Mesh(mergeBufferGeometries(woodGeos), mats.wood),
       new Mesh(mergeBufferGeometries(porcelainGeos), mats.porcelain),
       glassMesh,
-      stools,
+      this.stoolsMesh,
+      this.boothSeatsMesh,
     )
 
     this.chunk = {
@@ -880,6 +995,22 @@ export class CafeCar {
 
   get coffeeMeshRef(): Mesh {
     return this.coffeeMesh
+  }
+
+  get pickMeshes(): { stools: InstancedMesh; booths: InstancedMesh } {
+    return { stools: this.stoolsMesh, booths: this.boothSeatsMesh }
+  }
+
+  /** 将高脚凳或卡座的 instanceId 换算为统一的 CafeCar.seats 索引。 */
+  seatByPart(part: 'stools' | 'booths', instanceId: number): CustomCarSeatRef | undefined {
+    const idx = part === 'stools' ? instanceId : 6 + instanceId
+    return this.seats[idx]
+  }
+
+  setHighlight(part: 'stools' | 'booths', instanceId: number, on: boolean): void {
+    const mesh = part === 'stools' ? this.stoolsMesh : this.boothSeatsMesh
+    mesh.setColorAt(instanceId, on ? this.highlightColor : this.normalColor)
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
   }
 
   pressCoffee(): string {
@@ -911,13 +1042,43 @@ export class CafeCar {
   }
 }
 
-/** ===================== 01 车：流线型司机室（ATP/速度双联仪表盘 + 正前方 350km/h 双轨高速视野）===================== */
+/** 为司机室三联液晶屏裁剪水平 1/3 UV 切片 */
+function buildCockpitScreenQuad(
+  w: number,
+  h: number,
+  slot: 0 | 1 | 2,
+  x: number,
+  y: number,
+  z: number,
+  tiltYaw: number,
+): BufferGeometry {
+  const g = new PlaneGeometry(w, h)
+  const uv = g.getAttribute('uv')
+  if (uv) {
+    const u0 = slot / 3
+    const span = 1 / 3
+    for (let i = 0; i < uv.count; i++) {
+      uv.setX(i, u0 + uv.getX(i) * span)
+    }
+  }
+  g.rotateX(-0.46)
+  g.rotateY(Math.PI + tiltYaw)
+  g.translate(x, y, z)
+  return g
+}
+
+/** ===================== 01 车：CR400BF-Z 智能复兴号全景驾驶室（三联屏玻璃座舱 + 可入座主/副驾席 + 风笛/司控器/继电器柜）===================== */
 export class DriverCab {
   readonly chunk: CarChunk
-  private dashCanvas: HTMLCanvasElement
-  private dashCtx: CanvasRenderingContext2D
-  private dashTex: CanvasTexture
+  readonly seats: CustomCarSeatRef[] = []
+  private seatsMesh: InstancedMesh
+  private hornMesh: Mesh
+  private dashCanvas: HTMLCanvasElement | null = null
+  private dashCtx: CanvasRenderingContext2D | null = null
+  private dashTex: CanvasTexture | null = null
   private lastDashKey = ''
+  private highlightColor = new Color(1.42, 1.28, 0.92)
+  private normalColor = new Color(1, 1, 1)
   private disposables: { dispose(): void }[] = []
 
   constructor(mats: MaterialLibrary) {
@@ -935,29 +1096,67 @@ export class DriverCab {
     const metalGeos: BufferGeometry[] = []
     const redGeos: BufferGeometry[] = []
     const glassGeos: BufferGeometry[] = []
+    const stripGeos: BufferGeometry[] = []
 
-    // 地板（顶棚并入 wallGeos 省 1 Draw Call）
+    // 1. 驾驶室防滑橡胶地板 + 中央踏板防磨垫 + 顶棚柔光灯带与空调出风圆盘
     const floor = new Mesh(
-      boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: -0.05, z: centerZ, tint: [0.65, 0.68, 0.72] }),
+      mergeBufferGeometries([
+        boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: -0.05, z: centerZ, tint: [0.54, 0.57, 0.62] }),
+        boxSpecToGeo({ w: 1.18, h: 0.104, d: 2.8, x: 0, y: -0.049, z: 36.2, tint: [0.42, 0.45, 0.5] }),
+      ]),
       mats.floor,
     )
     wallGeos.push(
-      boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: H + 0.05, z: centerZ, tint: [0.84, 0.86, 0.9] }),
-      // 前挡风玻璃上方遮阳楣封板（与顶棚闭合不漏缝）
-      boxSpecToGeo({ w: W * 2.04, h: 0.34, d: 0.65, x: 0, y: H - 0.14, z: 38.48 }),
+      boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: H + 0.05, z: centerZ, tint: [0.86, 0.88, 0.92] }),
+      // 前挡风玻璃上方平顺设备眉板（严密闭合不漏天光）
+      boxSpecToGeo({ w: W * 2.04, h: 0.24, d: 0.56, x: 0, y: H - 0.11, z: 38.42, aoBottom: 0.86 }),
     )
-    group.add(floor)
+    stripGeos.push(
+      boxSpecToGeo({ w: 0.11, h: 0.022, d: 2.6, x: -0.68, y: H - 0.015, z: 36.4 }),
+      boxSpecToGeo({ w: 0.11, h: 0.022, d: 2.6, x: 0.68, y: H - 0.015, z: 36.4 }),
+      // 后壁继电器柜状态绿灯条与顶置列调指示灯
+      boxSpecToGeo({ w: 0.16, h: 0.024, d: 0.018, x: -1.12, y: 1.62, z: 35.09, tint: [0.35, 1.1, 0.55] }),
+      boxSpecToGeo({ w: 0.16, h: 0.024, d: 0.018, x: 1.12, y: 1.62, z: 35.09, tint: [0.35, 1.1, 0.55] }),
+      boxSpecToGeo({ w: 0.42, h: 0.032, d: 0.02, x: 0, y: 2.1, z: 38.14, tint: [0.55, 0.9, 1.25] }),
+    )
+    group.add(floor, new Mesh(mergeBufferGeometries(stripGeos), mats.stripOn))
 
-    // 侧墙 + 侧三角观察窗 + 倾斜流线前挡风玻璃（正前方视野完全通透，直视 350km/h 铁轨！）
+    // 2. 后壁左右行车安全继电器柜 / ATP 车载信号机柜（夹持中央玻璃门，配备拉手、散热百叶与车载灭火器）
+    for (const side of [-1, 1] as const) {
+      const cx = side * 1.14
+      wallGeos.push(
+        boxSpecToGeo({ w: 0.92, h: H - 0.04, d: 0.52, x: cx, y: (H - 0.04) / 2, z: 34.82, aoBottom: 0.7, tint: [0.88, 0.89, 0.91] }),
+      )
+      darkGeos.push(
+        // 电气柜门缝框与下部散热百叶格栅
+        boxSpecToGeo({ w: 0.76, h: 1.32, d: 0.02, x: cx, y: 1.26, z: 35.085 }),
+        boxSpecToGeo({ w: 0.62, h: 0.28, d: 0.025, x: cx, y: 0.36, z: 35.088 }),
+      )
+      metalGeos.push(
+        boxSpecToGeo({ w: 0.045, h: 0.18, d: 0.035, x: cx - side * 0.28, y: 1.18, z: 35.1 }),
+      )
+      colliders.push(makeAabb(cx, H / 2, 34.82, 0.46, H / 2, 0.26))
+    }
+    // 右侧信号柜旁红色干粉灭火器
+    redGeos.push(cylSpecToGeo({ rt: 0.072, rb: 0.072, h: 0.44, x: -0.76, y: 0.24, z: 35.16, segs: 10 }))
+    metalGeos.push(cylSpecToGeo({ rt: 0.022, rb: 0.03, h: 0.08, x: -0.76, y: 0.49, z: 35.16, segs: 8 }))
+
+    // 3. 侧墙 + 推拉侧观察窗框 + A 柱金属登乘握把 + 侧肘托
     for (const side of [-1, 1] as const) {
       wallGeos.push(
-        boxSpecToGeo({ w: 0.1, h: 0.92, d: len, x: side * (W + 0.05), y: 0.46, z: centerZ }),
+        boxSpecToGeo({ w: 0.1, h: 0.92, d: len, x: side * (W + 0.05), y: 0.46, z: centerZ, aoBottom: 0.72 }),
         boxSpecToGeo({ w: 0.1, h: 0.42, d: len, x: side * (W + 0.05), y: H - 0.21, z: centerZ }),
         boxSpecToGeo({ w: 0.1, h: 1.0, d: 1.2, x: side * (W + 0.05), y: 1.4, z: 35.1 }),
       )
       darkGeos.push(
-        // A 柱流线窗框
-        boxSpecToGeo({ w: 0.12, h: 1.45, d: 0.16, x: side * (W - 0.06), y: 1.56, z: 38.45, rx: -0.38, r: 0.02 }),
+        // A 柱流线窗框 + 侧观察窗中竖梃 + 软包侧窗肘托
+        boxSpecToGeo({ w: 0.13, h: 1.45, d: 0.18, x: side * (W - 0.06), y: 1.56, z: 38.45, rx: -0.38, r: 0.02 }),
+        boxSpecToGeo({ w: 0.05, h: 0.98, d: 0.06, x: side * (W - 0.01), y: 1.4, z: 36.9 }),
+        boxSpecToGeo({ w: 0.09, h: 0.055, d: 2.6, x: side * (W - 0.03), y: 0.93, z: 37.0, r: 0.018 }),
+      )
+      metalGeos.push(
+        // A 柱登乘竖握把
+        cylSpecToGeo({ rt: 0.016, rb: 0.016, h: 0.62, x: side * (W - 0.12), y: 1.36, z: 37.95, rx: -0.36, segs: 8 }),
       )
       glassGeos.push(
         boxSpecToGeo({ w: 0.02, h: 0.98, d: 2.8, x: side * (W + 0.01), y: 1.4, z: 37.1 }),
@@ -965,57 +1164,188 @@ export class DriverCab {
       colliders.push(makeAabb(side * (W + 0.05), H / 2, centerZ, 0.08, H / 2, len / 2))
     }
 
-    // 倾斜大视野前挡风玻璃 + 车头鼻锥上沿罩
+    // 4. 倾斜大视野前挡风玻璃 + 顶部半透防眩遮阳挡帘 + 双臂平行雨刮器
     glassGeos.push(
       boxSpecToGeo({ w: W * 1.92, h: 1.28, d: 0.025, x: 0, y: 1.52, z: 38.55, rx: -0.44 }),
+      // 顶部下拉半透深色防眩遮阳板（仅遮挡车窗最上沿刺眼天顶光，不挡前方轨道视野）
+      boxSpecToGeo({ w: W * 1.76, h: 0.22, d: 0.016, x: 0, y: 1.94, z: 38.31, rx: -0.44 }),
     )
     darkGeos.push(
       boxSpecToGeo({ w: W * 2.04, h: 0.92, d: 0.45, x: 0, y: 0.46, z: 38.82, r: 0.04 }),
-      boxSpecToGeo({ w: W * 1.96, h: 0.16, d: 0.28, x: 0, y: 2.08, z: 38.32, r: 0.02 }),
-      // 环抱式司机操纵台主体
-      boxSpecToGeo({ w: 2.88, h: 0.78, d: 0.82, x: 0, y: 0.42, z: 37.95, r: 0.04 }),
-      boxSpecToGeo({ w: 2.82, h: 0.26, d: 0.46, x: 0, y: 0.94, z: 38.18, rx: 0.28, r: 0.03 }),
+      boxSpecToGeo({ w: W * 1.96, h: 0.18, d: 0.32, x: 0, y: 2.08, z: 38.3, r: 0.02 }),
+      // 前窗外部双臂平行刮雨器（雨刮支臂 + 刮水胶条）
+      boxSpecToGeo({ w: 0.024, h: 0.68, d: 0.024, x: -0.42, y: 1.28, z: 38.69, rx: -0.44, rz: -0.18 }),
+      boxSpecToGeo({ w: 0.018, h: 0.64, d: 0.02, x: -0.5, y: 1.42, z: 38.63, rx: -0.44, rz: 0.04 }),
+      boxSpecToGeo({ w: 0.024, h: 0.68, d: 0.024, x: 0.42, y: 1.28, z: 38.69, rx: -0.44, rz: -0.18 }),
+      boxSpecToGeo({ w: 0.018, h: 0.64, d: 0.02, x: 0.34, y: 1.42, z: 38.63, rx: -0.44, rz: 0.04 }),
     )
-    // 牵引/制动双推杆 + 紧急制动蘑菇红钮
+
+    // 5. CR400BF-Z 环抱式三折驾驶操纵台 + 顶部纤薄防眩眉檐（绝不遮挡三联液晶屏！）+ 无人警惕安全脚踏板
+    darkGeos.push(
+      // 中央操纵台基座 + 左右环抱斜翼台（台面顶高 y = 0.80）
+      boxSpecToGeo({ w: 1.56, h: 0.78, d: 0.78, x: 0, y: 0.4, z: 38.04, r: 0.03 }),
+      boxSpecToGeo({ w: 0.88, h: 0.78, d: 0.76, x: 1.0, y: 0.4, z: 37.82, ry: -0.32, r: 0.03 }),
+      boxSpecToGeo({ w: 0.88, h: 0.78, d: 0.76, x: -1.0, y: 0.4, z: 37.82, ry: 0.32, r: 0.03 }),
+      // 三联液晶屏背壳托架（位于屏幕后方 z + 0.045）+ 屏顶纤薄遮光檐（y = 1.14，完全高于屏幕上沿！）
+      boxSpecToGeo({ w: 1.72, h: 0.34, d: 0.16, x: 0, y: 0.96, z: 38.04, rx: -0.46, r: 0.02 }),
+      boxSpecToGeo({ w: 1.76, h: 0.036, d: 0.24, x: 0, y: 1.14, z: 37.98, rx: 0.08, r: 0.012 }),
+      // 地板双侧无人警惕安全脚踏板（Deadman Vigilance Pedal）
+      boxSpecToGeo({ w: 0.34, h: 0.06, d: 0.24, x: 0, y: 0.04, z: 37.5, rx: 0.28 }),
+      // 右翼 GSM-R 无线调度电话座机与听筒
+      boxSpecToGeo({ w: 0.18, h: 0.06, d: 0.22, x: -0.86, y: 0.82, z: 37.62, ry: 0.32, r: 0.01 }),
+      boxSpecToGeo({ w: 0.055, h: 0.05, d: 0.2, x: -0.81, y: 0.86, z: 37.62, ry: 0.32, r: 0.014 }),
+    )
+
+    // 牵引/制动级位主司控器 T 型手柄（左顺手位 x = +0.38）+ 右制动手柄（x = -0.40）+ 旋钮组 + 保温水杯
     metalGeos.push(
-      cylSpecToGeo({ rt: 0.016, rb: 0.016, h: 0.22, x: -0.42, y: 0.92, z: 37.76, rx: -0.25, segs: 8 }),
-      boxSpecToGeo({ w: 0.12, h: 0.034, d: 0.042, x: -0.42, y: 1.03, z: 37.79, r: 0.01 }),
-      cylSpecToGeo({ rt: 0.016, rb: 0.016, h: 0.22, x: 0.42, y: 0.92, z: 37.76, rx: -0.2, segs: 8 }),
-      boxSpecToGeo({ w: 0.12, h: 0.034, d: 0.042, x: 0.42, y: 1.03, z: 37.79, r: 0.01 }),
+      // 操纵台前沿拉丝铝防撞压条
+      boxSpecToGeo({ w: 1.54, h: 0.032, d: 0.04, x: 0, y: 0.8, z: 37.63, r: 0.01 }),
+      // 左手牵引/制动级位金属刻度槽板 + T 型主司控器握柄
+      boxSpecToGeo({ w: 0.14, h: 0.02, d: 0.22, x: 0.38, y: 0.81, z: 37.69 }),
+      cylSpecToGeo({ rt: 0.014, rb: 0.014, h: 0.18, x: 0.38, y: 0.89, z: 37.69, rx: -0.26, segs: 8 }),
+      boxSpecToGeo({ w: 0.13, h: 0.036, d: 0.044, x: 0.38, y: 0.98, z: 37.72, r: 0.014 }),
+      // 右手制动手柄 + 头灯/雨刮金属旋钮 + 司机不锈钢保温杯
+      boxSpecToGeo({ w: 0.13, h: 0.02, d: 0.2, x: -0.4, y: 0.81, z: 37.69 }),
+      cylSpecToGeo({ rt: 0.014, rb: 0.014, h: 0.17, x: -0.4, y: 0.88, z: 37.7, rx: -0.18, segs: 8 }),
+      boxSpecToGeo({ w: 0.11, h: 0.034, d: 0.042, x: -0.4, y: 0.97, z: 37.72, r: 0.012 }),
+      cylSpecToGeo({ rt: 0.02, rb: 0.022, h: 0.025, x: 0.68, y: 0.81, z: 37.64, segs: 8 }),
+      cylSpecToGeo({ rt: 0.02, rb: 0.022, h: 0.025, x: 0.76, y: 0.81, z: 37.61, segs: 8 }),
+      cylSpecToGeo({ rt: 0.036, rb: 0.032, h: 0.16, x: -1.08, y: 0.87, z: 37.56, segs: 10 }),
+      // 紧急制动保护金属护圈
+      cylSpecToGeo({ rt: 0.052, rb: 0.054, h: 0.022, x: -0.19, y: 0.81, z: 37.68, segs: 10 }),
     )
+    // 红色蘑菇头紧急制动按钮
     redGeos.push(
-      cylSpecToGeo({ rt: 0.042, rb: 0.042, h: 0.055, x: 0.02, y: 0.85, z: 37.72, segs: 10 }),
+      cylSpecToGeo({ rt: 0.04, rb: 0.034, h: 0.052, x: -0.19, y: 0.842, z: 37.68, segs: 10 }),
     )
 
-    // 双司机航空减震座椅（左主驾、右副驾，留出中间观景站位）
-    for (const sx of [-0.68, 0.68]) {
-      darkGeos.push(
-        cylSpecToGeo({ rt: 0.09, rb: 0.12, h: 0.38, x: sx, y: 0.19, z: 36.68, segs: 8 }),
-        boxSpecToGeo({ w: 0.48, h: 0.11, d: 0.48, x: sx, y: 0.42, z: 36.68, r: 0.03 }),
-        boxSpecToGeo({ w: 0.46, h: 0.68, d: 0.1, x: sx, y: 0.78, z: 36.44, r: 0.03 }),
-      )
-      colliders.push(makeAabb(sx, 0.55, 36.65, 0.28, 0.55, 0.34))
+    // 可交互金色风笛鸣笛操纵按钮（置于中央偏左顺手位 x = +0.18，竖屏主驾视角内清晰可见！）
+    const hornMat = new MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xb45309,
+      emissiveIntensity: 0.5,
+      roughness: 0.25,
+      metalness: 0.65,
+    })
+    this.disposables.push(hornMat)
+    const hornGeo = mergeBufferGeometries([
+      cylSpecToGeo({ rt: 0.048, rb: 0.052, h: 0.024, x: 0, y: 0.012, z: 0, segs: 10 }),
+      cylSpecToGeo({ rt: 0.038, rb: 0.038, h: 0.046, x: 0, y: 0.04, z: 0, segs: 12 }),
+    ])
+    this.hornMesh = new Mesh(hornGeo, hornMat)
+    this.hornMesh.position.set(0.18, 0.8, 37.68)
+
+    // 6. 可入座人体工学气囊减震高背主驾座椅（居中 x=0, z=36.74 黄金视距，竖屏亦可尽览三联屏与前方双轨枕木！）+ 添乘副驾座
+    const cabChairMat = new MeshStandardMaterial({
+      color: 0x2a323d,
+      roughness: 0.45,
+      metalness: 0.15,
+      vertexColors: true,
+    })
+    this.disposables.push(cabChairMat)
+    const cabChairGeo = mergeBufferGeometries([
+      // 落地圆盘底座 + 气囊防震升降液压柱
+      cylSpecToGeo({ rt: 0.22, rb: 0.25, h: 0.035, x: 0, y: 0.018, z: 0, segs: 12, tint: [0.6, 0.64, 0.7] }),
+      cylSpecToGeo({ rt: 0.075, rb: 0.095, h: 0.4, x: 0, y: 0.22, z: 0, segs: 10, tint: [0.45, 0.48, 0.54] }),
+      // 加厚人体工学包裹坐垫
+      boxSpecToGeo({ w: 0.5, h: 0.11, d: 0.5, x: 0, y: 0.45, z: 0.02, r: 0.032, tint: [1.08, 1.1, 1.15] }),
+      // 分段高靠背 + 腰托 + 一体式航空头枕
+      boxSpecToGeo({ w: 0.48, h: 0.66, d: 0.1, x: 0, y: 0.82, z: -0.21, r: 0.032, tint: [1.02, 1.05, 1.1] }),
+      boxSpecToGeo({ w: 0.38, h: 0.18, d: 0.035, x: 0, y: 0.68, z: -0.15, tint: [1.18, 1.2, 1.26] }),
+      boxSpecToGeo({ w: 0.3, h: 0.2, d: 0.09, x: 0, y: 1.24, z: -0.19, r: 0.026, tint: [1.35, 1.28, 1.16] }),
+      // 左右可调折臂扶手
+      boxSpecToGeo({ w: 0.06, h: 0.045, d: 0.34, x: -0.27, y: 0.68, z: -0.02, r: 0.015, tint: [0.85, 0.88, 0.92] }),
+      boxSpecToGeo({ w: 0.06, h: 0.045, d: 0.34, x: 0.27, y: 0.68, z: -0.02, r: 0.015, tint: [0.85, 0.88, 0.92] }),
+      boxSpecToGeo({ w: 0.04, h: 0.2, d: 0.06, x: -0.26, y: 0.56, z: -0.14, tint: [0.6, 0.64, 0.7] }),
+      boxSpecToGeo({ w: 0.04, h: 0.2, d: 0.06, x: 0.26, y: 0.56, z: -0.14, tint: [0.6, 0.64, 0.7] }),
+    ])
+
+    const cabSeatDefs: {
+      x: number
+      z: number
+      label: string
+      windowSide: -1 | 0 | 1
+      altYaw: number
+    }[] = [
+      {
+        x: 0,
+        z: 36.74,
+        label: '司机室中央主驾座',
+        windowSide: -1,
+        altYaw: Math.PI - 0.68, // 切视角观察左侧并行二线与侧窗
+      },
+      {
+        x: 0.96,
+        z: 35.82,
+        label: '司机室添乘副驾座',
+        windowSide: 1,
+        altYaw: Math.PI - 0.78, // 侧看左观察窗
+      },
+    ]
+
+    this.seatsMesh = new InstancedMesh(cabChairGeo, cabChairMat, cabSeatDefs.length)
+    const m = new Matrix4()
+    const q = new Quaternion()
+    const p = new Vector3()
+    const s = new Vector3(1, 1, 1)
+    cabSeatDefs.forEach((cs, i) => {
+      q.identity()
+      m.compose(p.set(cs.x, 0, cs.z), q, s)
+      this.seatsMesh.setMatrixAt(i, m)
+      this.seatsMesh.setColorAt(i, this.normalColor)
+      colliders.push(makeAabb(cs.x, 0.55, cs.z, 0.24, 0.55, 0.24))
+      this.seats.push({
+        index: i,
+        label: cs.label,
+        x: cs.x,
+        z: cs.z,
+        seatY: 1.28,
+        seatZOffset: 0.02,
+        aisleX: 0,
+        standZ: 35.78,
+        windowSide: cs.windowSide,
+        initialYaw: Math.PI, // 正对车头前挡风玻璃与双线铁轨枕木
+        initialPitch: -0.09,
+        altYaw: cs.altYaw,
+        altPitch: -0.04,
+      })
+    })
+    this.seatsMesh.instanceMatrix.needsUpdate = true
+    if (this.seatsMesh.instanceColor) this.seatsMesh.instanceColor.needsUpdate = true
+
+    // 操纵台与车头鼻锥碰撞
+    colliders.push(makeAabb(0, 0.9, 38.24, W, 0.9, 0.72))
+
+    // 7. 三联屏玻璃化数字座舱（DMI-1 制动风压屏 + CTCS-3 ATP 圆盘速度主屏 + HMI 编组供电运行屏，紧凑环抱排布，单 Draw Call）
+    let dashMat: MeshBasicMaterial
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const c = document.createElement('canvas')
+      c.width = 768
+      c.height = 160
+      const ctx = c.getContext?.('2d') ?? null
+      if (ctx) {
+        this.dashCanvas = c
+        this.dashCtx = ctx
+        this.dashTex = new CanvasTexture(c)
+        this.dashTex.colorSpace = SRGBColorSpace
+        this.dashTex.magFilter = LinearFilter
+        dashMat = new MeshBasicMaterial({ map: this.dashTex })
+        this.disposables.push(this.dashTex, dashMat)
+      } else {
+        dashMat = new MeshBasicMaterial({ color: 0x0b1628 })
+        this.disposables.push(dashMat)
+      }
+    } else {
+      dashMat = new MeshBasicMaterial({ color: 0x0b1628 })
+      this.disposables.push(dashMat)
     }
-    // 操纵台与车头碰撞
-    colliders.push(makeAabb(0, 0.9, 38.25, W, 0.9, 0.75))
 
-    // ATP / 车速双联发光电子仪表盘（CanvasTexture 实时联动车速）
-    const c = document.createElement('canvas')
-    c.width = 512
-    c.height = 128
-    const ctx = c.getContext('2d')
-    if (!ctx) throw new Error('Canvas2D 不可用')
-    this.dashCanvas = c
-    this.dashCtx = ctx
-    this.dashTex = new CanvasTexture(c)
-    this.dashTex.colorSpace = SRGBColorSpace
-    this.dashTex.magFilter = LinearFilter
-    const dashMat = new MeshBasicMaterial({ map: this.dashTex })
-    this.disposables.push(this.dashTex, dashMat)
-
-    const dashMesh = new Mesh(new PlaneGeometry(1.48, 0.34), dashMat)
-    dashMesh.position.set(0, 0.99, 37.94)
-    dashMesh.rotation.set(-0.46, Math.PI, 0)
+    const dashGeo = mergeBufferGeometries([
+      buildCockpitScreenQuad(0.46, 0.27, 0, 0.56, 0.96, 37.82, -0.26), // 左翼 DMI 制动屏
+      buildCockpitScreenQuad(0.58, 0.3, 1, 0, 0.97, 37.9, 0), // 中央 CTCS-3 ATP 速度主屏（完全位于遮光罩前方，零遮挡！）
+      buildCockpitScreenQuad(0.46, 0.27, 2, -0.56, 0.96, 37.82, 0.26), // 右翼 HMI 编组与车站屏
+    ])
+    const dashMesh = new Mesh(dashGeo, dashMat)
 
     const glassMesh = new Mesh(mergeBufferGeometries(glassGeos), mats.glass)
     glassMesh.renderOrder = 2
@@ -1027,6 +1357,8 @@ export class DriverCab {
       new Mesh(mergeBufferGeometries(redGeos), mats.safetyRed),
       glassMesh,
       dashMesh,
+      this.seatsMesh,
+      this.hornMesh,
     )
 
     this.chunk = {
@@ -1041,48 +1373,125 @@ export class DriverCab {
     this.updateDashboard(350, '江南新城')
   }
 
+  get seatsMeshRef(): InstancedMesh {
+    return this.seatsMesh
+  }
+
+  get hornMeshRef(): Mesh {
+    return this.hornMesh
+  }
+
+  setHighlight(index: number, on: boolean): void {
+    this.seatsMesh.setColorAt(index, on ? this.highlightColor : this.normalColor)
+    if (this.seatsMesh.instanceColor) this.seatsMesh.instanceColor.needsUpdate = true
+  }
+
   updateDashboard(speedKmh: number, nextStation: string): void {
+    if (!this.dashCtx || !this.dashCanvas || !this.dashTex) return
     const spd = Math.round(speedKmh)
     const key = `${spd}|${nextStation}`
     if (key === this.lastDashKey) return
     this.lastDashKey = key
 
     const ctx = this.dashCtx
-    const w = this.dashCanvas.width
-    const h = this.dashCanvas.height
-    ctx.fillStyle = '#070c14'
-    ctx.fillRect(0, 0, w, h)
+    ctx.fillStyle = '#060b14'
+    ctx.fillRect(0, 0, 768, 160)
 
-    // 左屏：CTCS-3 ATP 速度弧表
+    // ---- 左屏 (0..256): DMI-1 制动缸 / 总风管气压柱状仪表 ----
     ctx.strokeStyle = '#1e3a5f'
-    ctx.lineWidth = 3
-    ctx.strokeRect(8, 8, 236, 112)
+    ctx.lineWidth = 2
+    ctx.strokeRect(6, 6, 244, 148)
     ctx.fillStyle = '#38bdf8'
-    ctx.font = 'bold 14px ui-monospace, monospace'
-    ctx.fillText('CTCS-3  ATP · 绿灯', 20, 28)
-    ctx.fillStyle = '#22c55e'
-    ctx.font = 'bold 46px ui-monospace, monospace'
-    ctx.fillText(`${String(spd).padStart(3, '0')}`, 22, 86)
-    ctx.fillStyle = '#94a3b8'
-    ctx.font = '15px ui-monospace, monospace'
-    ctx.fillText('km/h', 120, 84)
-    // 速度进度条
-    ctx.fillStyle = '#1e293b'
-    ctx.fillRect(20, 98, 210, 10)
-    ctx.fillStyle = spd > 300 ? '#38bdf8' : '#22c55e'
-    ctx.fillRect(20, 98, Math.round((Math.min(350, spd) / 350) * 210), 10)
+    ctx.font = 'bold 13px ui-monospace, monospace'
+    ctx.fillText('DMI-1  制动与风压监控', 16, 24)
+    const brakeKpa = spd < 5 ? 260 : spd < 300 ? Math.round(((300 - spd) / 300) * 140) : 0
+    const bars: [string, number, number, string][] = [
+      ['总风 880', 880, 1000, '#22c55e'],
+      ['列车管 600', 600, 700, '#38bdf8'],
+      [`制动 ${brakeKpa}`, brakeKpa, 400, '#f59e0b'],
+    ]
+    bars.forEach(([lbl, val, maxV, col], bi) => {
+      const bx = 22 + bi * 74
+      ctx.fillStyle = '#162032'
+      ctx.fillRect(bx, 38, 24, 82)
+      const bh = Math.round(Math.min(1, val / maxV) * 82)
+      ctx.fillStyle = col
+      ctx.fillRect(bx, 38 + (82 - bh), 24, bh)
+      ctx.fillStyle = '#cbd5e1'
+      ctx.font = '11px ui-monospace, monospace'
+      ctx.fillText(lbl, bx - 6, 138)
+    })
 
-    // 右屏：列车状态与前方车站
+    // ---- 中央主屏 (256..512): CTCS-3 ATP 圆形速度弧表 + 指针 + 绿灯信号机 ----
+    ctx.strokeStyle = '#2563eb'
+    ctx.lineWidth = 2.5
+    ctx.strokeRect(262, 6, 244, 148)
+    ctx.fillStyle = '#60a5fa'
+    ctx.font = 'bold 13px ui-monospace, monospace'
+    ctx.fillText('CTCS-3  FULL SUPERVISION', 274, 24)
+
+    // 速度圆弧刻度盘
+    const cx = 344
+    const cy = 98
+    const r = 48
+    ctx.strokeStyle = '#1e293b'
+    ctx.lineWidth = 8
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, Math.PI * 0.8, Math.PI * 2.2)
+    ctx.stroke()
+
+    const ratio = Math.max(0, Math.min(1, spd / 400))
+    const endAng = Math.PI * (0.8 + ratio * 1.4)
+    ctx.strokeStyle = spd > 305 ? '#38bdf8' : '#22c55e'
+    ctx.lineWidth = 8
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, Math.PI * 0.8, Math.max(Math.PI * 0.82, endAng))
+    ctx.stroke()
+
+    // 速度指针
+    ctx.strokeStyle = '#f8fafc'
+    ctx.lineWidth = 2.5
+    ctx.beginPath()
+    ctx.moveTo(cx, cy)
+    ctx.lineTo(cx + Math.cos(endAng) * (r - 8), cy + Math.sin(endAng) * (r - 8))
+    ctx.stroke()
+
+    // 中央数字车速与 L5 绿灯信号指示
+    ctx.fillStyle = '#f8fafc'
+    ctx.font = 'bold 34px ui-monospace, monospace'
+    ctx.fillText(`${String(spd).padStart(3, '0')}`, 408, 86)
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = '13px ui-monospace, monospace'
+    ctx.fillText('km/h · 限速 350', 406, 106)
+    ctx.fillStyle = '#22c55e'
+    ctx.beginPath()
+    ctx.arc(420, 128, 7, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillText('L5 绿灯 · 风笛就绪', 434, 132)
+
+    // ---- 右屏 (512..768): HMI 8 车编组牵引供电与前方站信息 ----
     ctx.strokeStyle = '#1e3a5f'
-    ctx.strokeRect(268, 8, 236, 112)
+    ctx.lineWidth = 2
+    ctx.strokeRect(518, 6, 244, 148)
     ctx.fillStyle = '#fbbf24'
-    ctx.font = 'bold 16px system-ui, "PingFang SC", sans-serif'
-    ctx.fillText(`G102 次  前方：${nextStation}`, 280, 34)
+    ctx.font = 'bold 15px system-ui, "PingFang SC", sans-serif'
+    ctx.fillText(`G102 次 · 前方 ${nextStation}`, 530, 28)
     ctx.fillStyle = '#4ade80'
-    ctx.font = '14px ui-monospace, monospace'
-    ctx.fillText('网压 27.5kV   牵引: 正常', 280, 64)
+    ctx.font = '13px ui-monospace, monospace'
+    ctx.fillText('接触网 27.5kV / 50Hz  受电弓 ▲', 530, 54)
     ctx.fillStyle = '#93c5fd'
-    ctx.fillText('制动缸 0 kPa  轴温: 正常', 280, 94)
+    ctx.fillText('牵引变流: 正常   轴温: 32℃', 530, 78)
+    // 8 节编组状态矩阵块
+    for (let k = 0; k < 8; k++) {
+      ctx.fillStyle = k % 2 === 0 ? '#22c55e' : '#38bdf8'
+      ctx.fillRect(530 + k * 27, 98, 22, 18)
+      ctx.fillStyle = '#07101d'
+      ctx.font = 'bold 11px ui-monospace, monospace'
+      ctx.fillText(`0${k + 1}`, 534 + k * 27, 111)
+    }
+    ctx.fillStyle = '#cbd5e1'
+    ctx.font = '11px ui-monospace, monospace'
+    ctx.fillText('CR400BF-Z 智能动车组全列联控', 530, 138)
 
     this.dashTex.needsUpdate = true
   }
