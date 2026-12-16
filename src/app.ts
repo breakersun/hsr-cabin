@@ -96,15 +96,32 @@ export async function bootApp(): Promise<void> {
   const world = new CollisionWorld()
   for (const c of cabin.colliders) world.addStatic(c)
 
-  // ---- 12 排 3+2 人体工学座椅（含整排 180° 旋转与靠背网袋读物）----
-  updateBoot(38, '安装 12 排人体工学 3+2 座椅')
+  // ---- 12 排 3+2 人体工学座椅（含整排 180° 旋转与靠背网袋读物）+ 全列 3 处自动感应门 ----
+  updateBoot(38, '安装 12 排人体工学 3+2 座椅与全列自动感应门')
   await nextFrame()
-  const seats = new SeatRows(mats, quality.shadows)
+  const seats = new SeatRows(mats, quality.shadows, sharedBuckets)
   economyGroup.add(seats.group)
   for (const c of seats.colliders) world.addStatic(c)
 
-  // ---- 客室内饰、可进入卫生间与行李架交互 ----
-  updateBoot(50, '布置行李架、电茶炉、可进入卫生间与随身微道具')
+  const doors = new DoorSystem(
+    [
+      { id: 'doorF', z: CAR.vestibuleZ },
+      { id: 'doorR', z: -CAR.vestibuleZ },
+      { id: 'doorCab', z: 34.42 },
+    ],
+    mats,
+    sharedBuckets,
+  )
+  scene.add(doors.group)
+  doors.doors.forEach((d, i) => world.setDynamic(d.id, doors.collider(i)))
+  doors.setOnPassableChange((id, passable) => {
+    const i = doors.doors.findIndex((d) => d.id === id)
+    if (i >= 0) world.setDynamic(id, passable ? null : doors.collider(i))
+    if (passable) sound.playDoorSound()
+  })
+
+  // ---- 客室内饰、可进入卫生间与行李架交互（统一提交跨模块静态几何桶）----
+  updateBoot(52, '布置行李架、电茶炉、可进入卫生间与随身微道具')
   await nextFrame()
   const interior = new Interior(mats, quality.shadows, sharedBuckets)
   economyGroup.add(interior.group)
@@ -116,7 +133,7 @@ export async function bootApp(): Promise<void> {
   scene.add(economyGroup)
 
   // ---- 多车厢编组：06车 餐车 + 04车 商务座 + 01车 司机室（按距离分块裁剪）----
-  updateBoot(64, '编组 04 车商务座、06 车餐车吧台与 01 车司机室')
+  updateBoot(70, '编组 04 车商务座、06 车餐车吧台与 01 车司机室')
   await nextFrame()
   const cafeCar = new CafeCar(mats)
   const businessCar = new BusinessCar(mats)
@@ -140,25 +157,6 @@ export async function bootApp(): Promise<void> {
     businessCar.chunk,
     driverCab.chunk,
   ]
-
-  // ---- 全列 3 处自动感应玻璃门（前通过台 / 后通过台 / 商务座-司机室隔断）----
-  updateBoot(74, '安装全列 3 处自动感应玻璃门')
-  await nextFrame()
-  const doors = new DoorSystem(
-    [
-      { id: 'doorF', z: CAR.vestibuleZ },
-      { id: 'doorR', z: -CAR.vestibuleZ },
-      { id: 'doorCab', z: 34.42 },
-    ],
-    mats,
-  )
-  scene.add(doors.group)
-  doors.doors.forEach((d, i) => world.setDynamic(d.id, doors.collider(i)))
-  doors.setOnPassableChange((id, passable) => {
-    const i = doors.doors.findIndex((d) => d.id === id)
-    if (i >= 0) world.setDynamic(id, passable ? null : doors.collider(i))
-    if (passable) sound.playDoorSound()
-  })
 
   // ---- 24h 多地貌与多天气窗外世界 ----
   updateBoot(84, '构建 24h 多地形多天气窗外世界')
@@ -830,11 +828,15 @@ export async function bootApp(): Promise<void> {
     }
     const seatTrans = player.updateSeatTransition(dt, ownRecline)
 
-    // ---- 多车厢分块距离裁剪（守住移动端 <60 Draw Calls / <80k 面红线）----
-    const cull = computeVisibleCarIndices(player.z, carChunks)
+    // ---- 多车厢视线感知分块裁剪（从任意车厢望向相邻车厢均完整渲染不穿帮，且守住移动端 <60 Draw Calls 红线）----
+    const lookDirZ = -Math.cos(player.yaw) * Math.cos(player.pitch)
+    const cull = computeVisibleCarIndices(player.z, carChunks, 3.5, lookDirZ)
     for (let i = 0; i < carChunks.length; i++) {
       carChunks[i]!.group.visible = cull.visible[i] ?? false
     }
+    cabin.liveryMesh.visible = player.freeFly
+    businessCar.setCabVisible(driverCab.chunk.group.visible)
+    businessCar.setDistantLod(player.z < 7.0 && !player.freeFly)
     const currentCar = carChunks[cull.currentIdx] ?? carChunks[1]!
 
     // 感应门探测

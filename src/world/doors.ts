@@ -22,7 +22,14 @@ import { makeAabb, type AABB } from '../physics/collision'
 import { DoorMachine } from '../interaction/machines'
 import { CAR } from './cabin'
 import type { MaterialLibrary } from './materials'
-import { mergeBufferGeometries, mergedBoxMesh, roundedBoxGeometry, type BoxSpec } from './geo'
+import {
+  boxSpecToGeo,
+  mergeBufferGeometries,
+  mergedBoxMesh,
+  roundedBoxGeometry,
+  type BoxSpec,
+  type SharedStaticBuckets,
+} from './geo'
 
 const EASE = (t: number): number => 1 - (1 - t) * (1 - t) // easeOut
 
@@ -46,7 +53,7 @@ export class DoorSystem {
   private quatTmp = new Quaternion()
   private scaleOne = new Vector3(1, 1, 1)
 
-  constructor(ids: { id: string; z: number }[], mats: MaterialLibrary) {
+  constructor(ids: { id: string; z: number }[], mats: MaterialLibrary, buckets?: SharedStaticBuckets) {
     const n = ids.length
     const panelMat = new MeshStandardMaterial({ color: 0xdedad0, roughness: 0.42, metalness: 0.42 })
     const panelH = CAR.doorH - 0.06
@@ -86,7 +93,12 @@ export class DoorSystem {
     })
     this.lampMesh.instanceMatrix.needsUpdate = true
     if (this.lampMesh.instanceColor) this.lampMesh.instanceColor.needsUpdate = true
-    this.group.add(this.panelMesh, trims, wins, this.lampMesh, mergedBoxMesh(railSpecs, mats.metal))
+    this.group.add(this.panelMesh, trims, wins, this.lampMesh)
+    if (buckets) {
+      for (const s of railSpecs) buckets.metal.push(boxSpecToGeo(s))
+    } else {
+      this.group.add(mergedBoxMesh(railSpecs, mats.metal))
+    }
     this.trims = trims
     this.wins = wins
     this.update(0) // 初始化实例矩阵（InstancedMesh 缓冲默认全零）

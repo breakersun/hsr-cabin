@@ -131,4 +131,12 @@ describe('Phase B 多车厢分块距离裁剪（守住移动端性能红线）',
     expect(r.currentIdx).toBe(0)
     expect(r.visible).toEqual([true, false, false, false])
   })
+
+  it('视线感知裁剪：在二等座任意位置（如 z = -7.5 出生点）望向商务座（lookDirZ > 0.04）时全程渲染商务座绝不透出车外，转身望向餐车时切换渲染餐车', () => {
+    const forward = computeVisibleCarIndices(-7.5, cars, 3.5, 0.95)
+    expect(forward.visible).toEqual([false, true, true, false])
+
+    const backward = computeVisibleCarIndices(6.0, cars, 3.5, -0.9)
+    expect(backward.visible).toEqual([true, true, false, false])
+  })
 })

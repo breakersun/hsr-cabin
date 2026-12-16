@@ -55,16 +55,19 @@ const DEG = Math.PI / 180
 const AXIS_X = new Vector3(1, 0, 0)
 
 /**
- * 纯函数：按玩家 Z 坐标计算当前所在车厢与需要渲染的车厢掩码（分块裁剪）。
+ * 纯函数：按玩家 Z 坐标与视线方向计算当前所在车厢与需要渲染的车厢掩码（分块裁剪）。
  * 策略：
  * - 当前车厢始终可见
  * - 商务座车（business）与司机室（cab）之间为透明玻璃隔断，始终互见
- * - 其他相邻车厢在距端墙 6.5m 以内自动预加载显示（早于通过台感应门开启，零穿帮）
+ * - 传入 lookDirZ（相机朝向 Z 分量）时：凡视线朝向前方风挡（lookDirZ >= 0.04），前方相邻车厢全程可见（从二等座任意排看向商务座绝不悬空透明！）；
+ *   凡视线朝向后方风挡（lookDirZ <= -0.04），后方相邻车厢全程可见；且前后远端邻车互斥不并存，严守移动端 <60 Draw Calls 红线！
+ * - 未传 lookDirZ 时保持纯距离阈值 preloadMargin 兼容单元测试。
  */
 export function computeVisibleCarIndices(
   playerZ: number,
   cars: readonly Pick<CarChunk, 'id' | 'zMin' | 'zMax'>[],
   preloadMargin = 3.5,
+  lookDirZ?: number,
 ): { currentIdx: number; visible: boolean[] } {
   let currentIdx = 0
   for (let i = 0; i < cars.length; i++) {
@@ -83,14 +86,66 @@ export function computeVisibleCarIndices(
     if ((curId === 'business' && c.id === 'cab') || (curId === 'cab' && c.id === 'business')) {
       return true
     }
-    // 距离该邻车边界 <= preloadMargin 时开启显示
     const distToCar = playerZ < c.zMin ? c.zMin - playerZ : playerZ > c.zMax ? playerZ - c.zMax : 0
-    return distToCar <= preloadMargin
+    if (distToCar <= preloadMargin) return true
+    if (lookDirZ !== undefined) {
+      if (i === currentIdx + 1 && lookDirZ >= 0.04) return true
+      if (i === currentIdx - 1 && lookDirZ <= -0.04) return true
+    }
+    return false
   })
   return { currentIdx, visible }
 }
 
-/** 通用车厢外壳辅助（地板 + 侧墙 + 全景大窗 + 弧顶 + 灯带 + 外侧金红飘带 + 端墙风挡口） */
+/** 04 车商务座电子门头铭牌与静音尊享信息屏贴图（兼容 Node 测试无 Canvas2D 环境） */
+function buildVipPlaqueMaterial(): MeshBasicMaterial {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return new MeshBasicMaterial({ color: 0x1a2436 })
+  }
+  const c = document.createElement('canvas')
+  c.width = 512
+  c.height = 96
+  const ctx = c.getContext?.('2d')
+  if (!ctx) return new MeshBasicMaterial({ color: 0x1a2436 })
+
+  const g = ctx.createLinearGradient(0, 0, 512, 0)
+  g.addColorStop(0, '#121924')
+  g.addColorStop(0.5, '#1b2638')
+  g.addColorStop(1, '#121924')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, 512, 96)
+
+  ctx.strokeStyle = '#d4af6a'
+  ctx.lineWidth = 4
+  ctx.strokeRect(4, 4, 504, 88)
+
+  // 左侧香槟金车厢徽标块
+  ctx.fillStyle = '#d4af6a'
+  ctx.fillRect(14, 14, 84, 68)
+  ctx.fillStyle = '#121822'
+  ctx.font = 'bold 34px system-ui, sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('04', 56, 44)
+  ctx.font = 'bold 12px system-ui, sans-serif'
+  ctx.fillText('VIP CAR', 56, 70)
+
+  // 主标题与状态信息
+  ctx.textAlign = 'left'
+  ctx.fillStyle = '#f8eed9'
+  ctx.font = 'bold 26px system-ui, "PingFang SC", "Noto Sans SC", sans-serif'
+  ctx.fillText('商务座尊享舱   BUSINESS CLASS', 114, 36)
+  ctx.fillStyle = '#7dd3fc'
+  ctx.font = '16px system-ui, "PingFang SC", sans-serif'
+  ctx.fillText('● 静音车厢  ·  1+2 独立全平包厢  ·  祝您尊享旅途', 114, 68)
+
+  const tex = new CanvasTexture(c)
+  tex.colorSpace = SRGBColorSpace
+  tex.magFilter = LinearFilter
+  return new MeshBasicMaterial({ map: tex })
+}
+
+/** 通用车厢外壳辅助（地板 + 侧墙 + 全景大窗 + 弧顶合批 + 灯带 + 密封端墙风挡口） */
 function buildCarShell(
   centerZ: number,
   halfL: number,
@@ -105,6 +160,8 @@ function buildCarShell(
     metalGeos: BufferGeometry[]
     woodGeos: BufferGeometry[]
     glassGeos: BufferGeometry[]
+    floorGeos?: BufferGeometry[]
+    stripGeos?: BufferGeometry[]
   },
 ): { group: Group; colliders: AABB[] } {
   const group = new Group()
@@ -115,39 +172,34 @@ function buildCarShell(
   const winYMid = (CAR.windowY0 + CAR.windowY1) / 2
   const winH = CAR.windowY1 - CAR.windowY0
 
-  // 地板 + 顶棚 + 灯带 + 外侧飘带
-  const floorGeo = boxSpecToGeo({
-    w: W * 2,
-    h: 0.1,
-    d: halfL * 2,
-    x: 0,
-    y: -0.05,
-    z: centerZ,
-    tint: [0.88, 0.88, 0.9],
-  })
-  const floor = new Mesh(floorGeo, mats.floor)
+  // 地板（支持自定义分区礼宾地毯）
+  const floorGeos = opts.floorGeos ?? [
+    boxSpecToGeo({
+      w: W * 2,
+      h: 0.1,
+      d: halfL * 2,
+      x: 0,
+      y: -0.05,
+      z: centerZ,
+      tint: [0.88, 0.88, 0.9],
+    }),
+  ]
+  const floor = new Mesh(mergeBufferGeometries(floorGeos), mats.floor)
   floor.receiveShadow = true
 
-  const ceilGeo = mergeBufferGeometries([
-    boxSpecToGeo({ w: W * 2, h: 0.1, d: halfL * 2, x: 0, y: H + 0.05, z: centerZ, tint: [0.96, 0.96, 0.98] }),
-    boxSpecToGeo({ w: 1.32, h: 0.03, d: halfL * 2 - 0.6, x: 0, y: H - 0.012, z: centerZ, r: 0.01 }),
-  ])
-  const ceiling = new Mesh(ceilGeo, mats.ceiling)
+  // 顶棚直接并入 wallGeos（省 1 Draw Call）
+  opts.wallGeos.push(
+    boxSpecToGeo({ w: W * 2, h: 0.1, d: halfL * 2, x: 0, y: H + 0.05, z: centerZ, tint: [0.98, 0.98, 1.0] }),
+    boxSpecToGeo({ w: 1.32, h: 0.03, d: halfL * 2 - 0.6, x: 0, y: H - 0.012, z: centerZ, r: 0.01, tint: [1.02, 1.02, 1.02] }),
+  )
 
-  const stripGeo = mergeBufferGeometries([
+  const stripList = opts.stripGeos ?? []
+  stripList.push(
     boxSpecToGeo({ w: 0.14, h: 0.026, d: halfL * 2 - 1.2, x: -0.78, y: H - 0.018, z: centerZ, r: 0.01 }),
     boxSpecToGeo({ w: 0.14, h: 0.026, d: halfL * 2 - 1.2, x: 0.78, y: H - 0.018, z: centerZ, r: 0.01 }),
-  ])
-  const strips = new Mesh(stripGeo, mats.stripOn)
-
-  const liveryGeo = mergeBufferGeometries([
-    boxSpecToGeo({ w: 0.02, h: 0.24, d: halfL * 2, x: -(W + 0.11), y: 0.63, z: centerZ }),
-    boxSpecToGeo({ w: 0.02, h: 0.16, d: halfL * 2, x: -(W + 0.11), y: 1.87, z: centerZ }),
-    boxSpecToGeo({ w: 0.02, h: 0.24, d: halfL * 2, x: W + 0.11, y: 0.63, z: centerZ }),
-    boxSpecToGeo({ w: 0.02, h: 0.16, d: halfL * 2, x: W + 0.11, y: 1.87, z: centerZ }),
-  ])
-  const livery = new Mesh(liveryGeo, mats.livery)
-  group.add(floor, ceiling, strips, livery)
+  )
+  const strips = new Mesh(mergeBufferGeometries(stripList), mats.stripOn)
+  group.add(floor, strips)
 
   const zStart = centerZ - halfL
   const zEnd = centerZ + halfL
@@ -203,8 +255,10 @@ function buildCarShell(
       }
       const bw = opts.windowHalfW * 2
       opts.darkGeos.push(
-        boxSpecToGeo({ w: 0.06, h: 0.036, d: bw + 0.02, x: side * (W + 0.004), y: CAR.windowY1 - 0.025, z: bz }),
-        boxSpecToGeo({ w: 0.06, h: 0.036, d: bw + 0.02, x: side * (W + 0.004), y: CAR.windowY0 + 0.025, z: bz }),
+        boxSpecToGeo({ w: 0.068, h: 0.042, d: bw + 0.04, x: side * (W + 0.002), y: CAR.windowY1 - 0.022, z: bz }),
+        boxSpecToGeo({ w: 0.068, h: 0.042, d: bw + 0.04, x: side * (W + 0.002), y: CAR.windowY0 + 0.022, z: bz }),
+        boxSpecToGeo({ w: 0.065, h: winH, d: 0.045, x: side * (W + 0.002), y: winYMid, z: b0 + 0.02 }),
+        boxSpecToGeo({ w: 0.065, h: winH, d: 0.045, x: side * (W + 0.002), y: winYMid, z: b1 - 0.02 }),
       )
       opts.glassGeos.push(
         boxSpecToGeo({ w: 0.018, h: winH - 0.06, d: bw - 0.04, x: side * (W + 0.018), y: winYMid, z: bz }),
@@ -220,33 +274,41 @@ function buildCarShell(
     colliders.push(makeAabb(side * (W + wallT / 2), H / 2, centerZ, wallT / 2, H / 2, halfL))
   }
 
-  // 前后端墙
+  // 前后端墙 + 密封风挡接缝圈
   const ends: [number, boolean][] = [
     [zStart + 0.08, opts.openRear],
     [zEnd - 0.08, opts.openFront],
   ]
   for (const [ez, isOpen] of ends) {
+    const dir = ez < centerZ ? -1 : 1
     if (isOpen) {
       const gangHalfW = 0.56
       const sideW = W - gangHalfW
       const lx = -(gangHalfW + sideW / 2)
       const rx = gangHalfW + sideW / 2
       opts.wallGeos.push(
-        boxSpecToGeo({ w: sideW, h: H, d: 0.12, x: lx, y: H / 2, z: ez, aoBottom: 0.72 }),
-        boxSpecToGeo({ w: sideW, h: H, d: 0.12, x: rx, y: H / 2, z: ez, aoBottom: 0.72 }),
-        boxSpecToGeo({ w: gangHalfW * 2, h: H - 2.02, d: 0.12, x: 0, y: (2.02 + H) / 2, z: ez }),
+        boxSpecToGeo({ w: sideW, h: H, d: 0.16, x: lx, y: H / 2, z: ez, aoBottom: 0.72 }),
+        boxSpecToGeo({ w: sideW, h: H, d: 0.16, x: rx, y: H / 2, z: ez, aoBottom: 0.72 }),
+        boxSpecToGeo({ w: gangHalfW * 2, h: H - 2.02, d: 0.16, x: 0, y: (2.02 + H) / 2, z: ez }),
       )
       opts.metalGeos.push(
-        boxSpecToGeo({ w: 0.06, h: 2.02, d: 0.14, x: -gangHalfW, y: 1.01, z: ez }),
-        boxSpecToGeo({ w: 0.06, h: 2.02, d: 0.14, x: gangHalfW, y: 1.01, z: ez }),
-        boxSpecToGeo({ w: gangHalfW * 2 + 0.06, h: 0.06, d: 0.14, x: 0, y: 2.04, z: ez }),
+        boxSpecToGeo({ w: 0.065, h: 2.02, d: 0.22, x: -gangHalfW, y: 1.01, z: ez }),
+        boxSpecToGeo({ w: 0.065, h: 2.02, d: 0.22, x: gangHalfW, y: 1.01, z: ez }),
+        boxSpecToGeo({ w: gangHalfW * 2 + 0.08, h: 0.065, d: 0.22, x: 0, y: 2.04, z: ez }),
+        boxSpecToGeo({ w: gangHalfW * 2 + 0.06, h: 0.016, d: 0.28, x: 0, y: 0.006, z: ez + dir * 0.08 }),
+      )
+      // 端墙外侧密封橡胶护套，与邻车风挡无缝咬合不漏光
+      opts.darkGeos.push(
+        boxSpecToGeo({ w: 0.12, h: 2.2, d: 0.26, x: -0.66, y: 1.1, z: ez + dir * 0.1 }),
+        boxSpecToGeo({ w: 0.12, h: 2.2, d: 0.26, x: 0.66, y: 1.1, z: ez + dir * 0.1 }),
+        boxSpecToGeo({ w: 1.48, h: 0.14, d: 0.26, x: 0, y: 2.16, z: ez + dir * 0.1 }),
       )
       colliders.push(
         makeAabb(lx, H / 2, ez, sideW / 2, H / 2, 0.12),
         makeAabb(rx, H / 2, ez, sideW / 2, H / 2, 0.12),
       )
     } else {
-      opts.wallGeos.push(boxSpecToGeo({ w: W * 2, h: H, d: 0.14, x: 0, y: H / 2, z: ez, aoBottom: 0.72 }))
+      opts.wallGeos.push(boxSpecToGeo({ w: W * 2, h: H, d: 0.16, x: 0, y: H / 2, z: ez, aoBottom: 0.72 }))
       opts.woodGeos.push(boxSpecToGeo({ w: W * 1.85, h: 0.16, d: 0.03, x: 0, y: 1.15, z: ez + (ez < centerZ ? 0.09 : -0.09) }))
       colliders.push(makeAabb(0, H / 2, ez, W, H / 2, 0.12))
     }
@@ -258,7 +320,7 @@ function buildCarShell(
 /** 04 车商务座 1+2 布局安全过道中心 X（介于左单人舱 -0.90 与右双人舱 +0.36 之间，净宽 1.26m，兼容 x=0 风挡直行） */
 export const BUSINESS_AISLE_X = -0.27
 
-/** ===================== 04 车：商务座车（1+2 宽体真皮三档全平座椅）===================== */
+/** ===================== 04 车：CR400BF-Z 智能复兴号旗舰商务座尊享舱（1+2 环抱式私密太空舱包厢）===================== */
 export class BusinessCar {
   readonly chunk: CarChunk
   readonly seats: BusinessSeatRef[] = []
@@ -266,84 +328,251 @@ export class BusinessCar {
   private cushionMesh: InstancedMesh
   private backMesh: InstancedMesh
   private legRestMesh: InstancedMesh
+  private metalMesh: Mesh
+  private glassMesh: Mesh
+  private cabBackdropMesh: Mesh
   private dirty = new Set<number>()
   private mTmp = new Matrix4()
   private pos = new Vector3()
   private quat = new Quaternion()
   private scaleOne = new Vector3(1, 1, 1)
-  private highlightColor = new Color(1.45, 1.25, 0.9)
+  private highlightColor = new Color(1.38, 1.22, 0.92)
   private normalColor = new Color(1, 1, 1)
   private disposables: { dispose(): void }[] = []
 
   constructor(mats: MaterialLibrary) {
     const centerZ = 23.0
     const halfL = 11.5
+    const W = CAR.halfW
+    const H = CAR.height
     const wallGeos: BufferGeometry[] = []
     const darkGeos: BufferGeometry[] = []
     const metalGeos: BufferGeometry[] = []
     const woodGeos: BufferGeometry[] = []
     const glassGeos: BufferGeometry[] = []
+    const stripGeos: BufferGeometry[] = []
 
-    const windowBayZs = [14.6, 17.6, 20.6, 23.6, 26.6, 29.6, 32.4]
+    // 1. 定制商务舱深海蓝灰绒面礼宾地毯 + 过道中央编织迎宾地毯带
+    const floorGeos: BufferGeometry[] = [
+      // 左单人包厢区深色静音地毯
+      boxSpecToGeo({ w: 0.78, h: 0.1, d: halfL * 2, x: -1.26, y: -0.05, z: centerZ, tint: [0.46, 0.5, 0.58] }),
+      // 1.22m 宽中央礼宾绒面走道毯（中心 x = -0.27）
+      boxSpecToGeo({ w: 1.22, h: 0.102, d: halfL * 2, x: -0.27, y: -0.049, z: centerZ, tint: [0.64, 0.67, 0.75] }),
+      // 右双人包厢区深色静音地毯
+      boxSpecToGeo({ w: 1.32, h: 0.1, d: halfL * 2, x: 0.99, y: -0.05, z: centerZ, tint: [0.46, 0.5, 0.58] }),
+    ]
+    // 过道地毯双侧拉丝香槟金属嵌条 + 暖金地脚氛围灯线
+    metalGeos.push(
+      boxSpecToGeo({ w: 0.022, h: 0.008, d: 20.6, x: -0.88, y: 0.004, z: centerZ }),
+      boxSpecToGeo({ w: 0.022, h: 0.008, d: 20.6, x: 0.34, y: 0.004, z: centerZ }),
+    )
+    stripGeos.push(
+      boxSpecToGeo({ w: 0.014, h: 0.01, d: 19.6, x: -0.895, y: 0.008, z: centerZ, tint: [0.95, 0.76, 0.45] }),
+      boxSpecToGeo({ w: 0.014, h: 0.01, d: 19.6, x: 0.355, y: 0.008, z: centerZ, tint: [0.95, 0.76, 0.45] }),
+    )
+
+    const windowBayZs = [14.6, 17.6, 20.6, 23.6, 26.6, 29.6, 32.2]
     const shell = buildCarShell(centerZ, halfL, mats, {
-      openFront: true, // 通往司机室（由透明玻璃感应门分隔）
+      openFront: true, // 通往司机室（透明玻璃观景隔断）
       openRear: true, // 通往二等座车
       windowBayZs,
-      windowHalfW: 1.05, // 商务座超宽全景大窗
+      windowHalfW: 1.04, // 商务座超宽全景落地感大窗
       wallGeos,
       darkGeos,
       metalGeos,
       woodGeos,
       glassGeos,
+      floorGeos,
+      stripGeos,
     })
 
-    // 商务座前端透明司机室观景隔断（两侧落地透明玻璃，直视司机室仪表盘与 350km/h 前方铁轨！）
+    // 2. 智能复兴号标志性胡桃木弧形顶侧服务舱带（取代二等座笨重开放行李架，开阔奢华）+ 顶部柔光格栅灯阵
+    for (const side of [-1, 1] as const) {
+      woodGeos.push(
+        // 窗楣上方流线内弧胡桃木装饰舱顶带
+        boxSpecToGeo({
+          w: 0.32,
+          h: 0.14,
+          d: 20.8,
+          x: side * (W - 0.14),
+          y: H - 0.24,
+          z: centerZ,
+          rz: side * 0.34,
+          r: 0.025,
+          aoBottom: 0.8,
+        }),
+        // 侧墙下半部胡桃木护墙板腰线与宽幅胡桃木茶歇窗台
+        boxSpecToGeo({ w: 0.036, h: 0.68, d: 20.8, x: side * (W - 0.012), y: 0.38, z: centerZ, aoBottom: 0.7 }),
+        boxSpecToGeo({ w: 0.13, h: 0.042, d: 20.8, x: side * (W - 0.048), y: CAR.windowY0 - 0.01, z: centerZ, r: 0.016 }),
+      )
+      // 弧顶金属收边装饰亮条与隐藏式暗色空调条形风口
+      metalGeos.push(
+        boxSpecToGeo({ w: 0.026, h: 0.026, d: 20.8, x: side * (W - 0.28), y: H - 0.2, z: centerZ, r: 0.008 }),
+        boxSpecToGeo({ w: 0.024, h: 0.03, d: 20.8, x: side * (W - 0.024), y: 0.72, z: centerZ }),
+      )
+      darkGeos.push(
+        boxSpecToGeo({ w: 0.04, h: 0.02, d: 20.4, x: side * 1.02, y: H - 0.01, z: centerZ }),
+      )
+      // 全景窗顶部雅致半降百叶遮阳帘盒与窗柱壁灯装饰壁板
+      for (let wi = 0; wi < windowBayZs.length; wi++) {
+        const bz = windowBayZs[wi]!
+        woodGeos.push(
+          boxSpecToGeo({ w: 0.05, h: 0.09, d: 2.04, x: side * (W - 0.02), y: CAR.windowY1 - 0.05, z: bz, r: 0.012 }),
+        )
+        if (wi < windowBayZs.length - 1) {
+          const pz = (bz + windowBayZs[wi + 1]!) / 2
+          darkGeos.push(boxSpecToGeo({ w: 0.04, h: 0.44, d: 0.16, x: side * (W - 0.015), y: 1.32, z: pz, r: 0.012 }))
+          stripGeos.push(
+            boxSpecToGeo({ w: 0.046, h: 0.26, d: 0.04, x: side * (W - 0.018), y: 1.32, z: pz, r: 0.01, tint: [1.0, 0.84, 0.58] }),
+          )
+        }
+      }
+    }
+    // 拱顶中央 5 组现代方格柔光天幕灯板 + 圆形音响阵列
+    for (const cz of [15.4, 19.2, 23.0, 26.8, 30.6]) {
+      stripGeos.push(
+        boxSpecToGeo({ w: 0.72, h: 0.022, d: 1.45, x: 0, y: H - 0.02, z: cz, r: 0.008, tint: [1.0, 0.95, 0.86] }),
+      )
+      darkGeos.push(
+        boxSpecToGeo({ w: 0.8, h: 0.016, d: 1.54, x: 0, y: H - 0.012, z: cz, r: 0.01 }),
+        cylSpecToGeo({ rt: 0.068, rb: 0.068, h: 0.018, x: 0, y: H - 0.022, z: cz + 1.9, segs: 10 }),
+      )
+    }
+
+    // 3. 前后礼宾玄关屏风隔断 + 04车 VIP 发光电子门头屏 + 迎宾茶歇服务吧台柜（过道 x ∈ [-0.90, +0.36] 完全畅通！）
+    for (const pz of [12.72, 33.36]) {
+      // 左侧窄礼宾隔断（x ∈ [-1.64, -0.92]）与右侧宽礼宾隔断（x ∈ [0.38, 1.64]）
+      woodGeos.push(
+        boxSpecToGeo({ w: 0.72, h: 1.24, d: 0.12, x: -1.28, y: 0.62, z: pz, r: 0.02, aoBottom: 0.7 }),
+        boxSpecToGeo({ w: 1.26, h: 1.24, d: 0.12, x: 1.01, y: 0.62, z: pz, r: 0.02, aoBottom: 0.7 }),
+        // 门头横梁胡桃木饰板
+        boxSpecToGeo({ w: W * 2 - 0.08, h: 0.34, d: 0.14, x: 0, y: 2.12, z: pz, r: 0.015 }),
+      )
+      // 隔断上半部通透艺术磨砂玻璃屏风 + 拉丝香槟金属立柱框
+      glassGeos.push(
+        boxSpecToGeo({ w: 0.64, h: 0.68, d: 0.024, x: -1.28, y: 1.59, z: pz }),
+        boxSpecToGeo({ w: 1.16, h: 0.68, d: 0.024, x: 1.01, y: 1.59, z: pz }),
+      )
+      metalGeos.push(
+        boxSpecToGeo({ w: 0.05, h: 1.96, d: 0.14, x: -0.92, y: 0.98, z: pz, r: 0.014 }),
+        boxSpecToGeo({ w: 0.05, h: 1.96, d: 0.14, x: 0.38, y: 0.98, z: pz, r: 0.014 }),
+      )
+      stripGeos.push(
+        boxSpecToGeo({ w: 0.018, h: 1.82, d: 0.04, x: -0.89, y: 0.96, z: pz, tint: [1.0, 0.85, 0.55] }),
+        boxSpecToGeo({ w: 0.018, h: 1.82, d: 0.04, x: 0.35, y: 0.96, z: pz, tint: [1.0, 0.85, 0.55] }),
+      )
+      shell.colliders.push(
+        makeAabb(-1.28, 0.98, pz, 0.36, 0.98, 0.1),
+        makeAabb(1.01, 0.98, pz, 0.63, 0.98, 0.1),
+      )
+    }
+
+    // 后端右侧（z = 13.28, x = 1.06）VIP 迎宾茶水/香薰礼宾台
+    woodGeos.push(
+      boxSpecToGeo({ w: 1.08, h: 0.86, d: 0.52, x: 1.05, y: 0.43, z: 13.28, r: 0.025, aoBottom: 0.68 }),
+    )
+    metalGeos.push(
+      boxSpecToGeo({ w: 1.12, h: 0.036, d: 0.56, x: 1.05, y: 0.88, z: 13.28, r: 0.012 }),
+      // 迎宾托盘、白瓷茶壶与暖光迎宾台灯座
+      boxSpecToGeo({ w: 0.46, h: 0.016, d: 0.28, x: 0.96, y: 0.91, z: 13.28, r: 0.008 }),
+      cylSpecToGeo({ rt: 0.055, rb: 0.07, h: 0.16, x: 0.88, y: 0.99, z: 13.28, segs: 10 }),
+      cylSpecToGeo({ rt: 0.03, rb: 0.034, h: 0.07, x: 1.05, y: 0.95, z: 13.24, segs: 8 }),
+      cylSpecToGeo({ rt: 0.02, rb: 0.05, h: 0.2, x: 1.36, y: 0.99, z: 13.28, segs: 8 }),
+    )
+    stripGeos.push(
+      cylSpecToGeo({ rt: 0.075, rb: 0.1, h: 0.13, x: 1.36, y: 1.13, z: 13.28, segs: 10 }),
+    )
+    shell.colliders.push(makeAabb(1.05, 0.55, 13.28, 0.58, 0.55, 0.3))
+
+    // 04 车 VIP 门头双面电子屏与铭牌（从 05 车看过来与车内前后均可清晰看到 "04 VIP 商务座尊享舱"）
+    const vipPlaqueMat = buildVipPlaqueMaterial()
+    this.disposables.push(vipPlaqueMat)
+    const plaqueGeos = [
+      boxSpecToGeo({ w: 1.34, h: 0.25, d: 0.02, x: -0.25, y: 2.12, z: 12.63 }), // 面向 05 车来客（-Z）
+      boxSpecToGeo({ w: 1.34, h: 0.25, d: 0.02, x: -0.25, y: 2.12, z: 12.81, ry: Math.PI }), // 面向 04 车内后视
+      boxSpecToGeo({ w: 1.34, h: 0.25, d: 0.02, x: -0.25, y: 2.12, z: 33.27 }), // 面向 04 车内前视
+    ]
+    const vipPlaqueMesh = new Mesh(mergeBufferGeometries(plaqueGeos), vipPlaqueMat)
+
+    // 商务座前端透明司机室观景隔断（两侧落地透明玻璃）+ 远距裁剪防穿帮深色驾驶舱背板
     glassGeos.push(
       boxSpecToGeo({ w: 0.92, h: 1.68, d: 0.025, x: -1.06, y: 1.24, z: 34.34 }),
       boxSpecToGeo({ w: 0.92, h: 1.68, d: 0.025, x: 1.06, y: 1.24, z: 34.34 }),
     )
-    // 胡桃木雅致侧墙腰线饰条
-    for (const side of [-1, 1] as const) {
-      woodGeos.push(
-        boxSpecToGeo({ w: 0.03, h: 0.14, d: 21.0, x: side * (CAR.halfW - 0.01), y: 0.68, z: centerZ, r: 0.008 }),
-      )
-    }
+    const cabBackMat = new MeshBasicMaterial({ color: 0x161d28 })
+    this.disposables.push(cabBackMat)
+    this.cabBackdropMesh = new Mesh(
+      boxSpecToGeo({ w: W * 2, h: H, d: 0.08, x: 0, y: H / 2, z: 34.52 }),
+      cabBackMat,
+    )
+    this.cabBackdropMesh.visible = true
 
-    // 暗棕/香槟金真皮材质（商务座专属）
+    // 4. 旗舰双色精雕「鱼骨/环抱太空舱」商务座椅（开启 vertexColors 单批次实现珍珠香槟外壳 + 胡桃木扶手台 + 炭灰吸音内衬 + 触控屏）
     const leatherMat = new MeshStandardMaterial({
-      color: 0x5c3624,
-      roughness: 0.42,
-      metalness: 0.08,
+      color: 0x7a442a,
+      roughness: 0.38,
+      metalness: 0.06,
+      vertexColors: true,
     })
     const champagneMat = new MeshStandardMaterial({
-      color: 0xcbb184,
-      roughness: 0.34,
-      metalness: 0.48,
+      color: 0xd9c8ab,
+      roughness: 0.3,
+      metalness: 0.38,
+      vertexColors: true,
     })
     this.disposables.push(leatherMat, champagneMat)
 
-    // 1+2 布局 × 5 排 = 15 座宽体太空舱商务座（全 InstancedMesh）
+    // 1+2 布局 × 5 排 = 15 座宽体太空舱商务座
     const rowZs = [15.4, 19.2, 23.0, 26.8, 30.6]
     const seatXs = [-1.23, 0.68, 1.3]
     const seatLetters = ['A', 'C', 'F']
     const count = rowZs.length * seatXs.length
 
-    // 香槟金半包围太空舱外壳 + 独立鹅颈阅读灯 + 小食托盘台
     const shellGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.6, 0.92, 0.14, 0.04).translate(0, 0.52, -0.46), // 弧形后壳
-      roundedBoxGeometry(0.07, 0.64, 0.86, 0.028).translate(-0.285, 0.42, -0.04), // 左扶手隔板
-      roundedBoxGeometry(0.07, 0.64, 0.86, 0.028).translate(0.285, 0.42, -0.04), // 右扶手隔板
-      roundedBoxGeometry(0.32, 0.03, 0.23, 0.01).translate(0.15, 0.71, 0.35), // 独立侧挂小食托盘
-      cylSpecToGeo({ rt: 0.015, rb: 0.015, h: 0.34, x: -0.23, y: 0.92, z: -0.34, segs: 8 }), // 鹅颈阅读灯杆
+      // 珍珠香槟高背环抱式外舱壳 + 底座裙边
+      boxSpecToGeo({ w: 0.61, h: 1.12, d: 0.13, x: 0, y: 0.58, z: -0.45, r: 0.045, aoBottom: 0.74, tint: [1.02, 0.98, 0.92] }),
+      boxSpecToGeo({ w: 0.56, h: 0.2, d: 0.64, x: 0, y: 0.11, z: -0.06, aoBottom: 0.6, tint: [0.42, 0.44, 0.48] }),
+      // 炭灰菱格吸音私密内衬背板
+      boxSpecToGeo({ w: 0.53, h: 0.98, d: 0.04, x: 0, y: 0.59, z: -0.38, tint: [0.34, 0.36, 0.4] }),
+      // 航空头等舱式双侧前伸私密耳翼（坐入包厢即拥有专属半包围侧翼）
+      boxSpecToGeo({ w: 0.075, h: 0.44, d: 0.34, x: -0.27, y: 0.92, z: -0.28, r: 0.028, tint: [1.0, 0.96, 0.9] }),
+      boxSpecToGeo({ w: 0.075, h: 0.44, d: 0.34, x: 0.27, y: 0.92, z: -0.28, r: 0.028, tint: [1.0, 0.96, 0.9] }),
+      // 左右流线瀑布式宽体扶手箱侧围
+      boxSpecToGeo({ w: 0.085, h: 0.64, d: 0.88, x: -0.275, y: 0.34, z: -0.02, r: 0.028, aoBottom: 0.72, tint: [0.98, 0.94, 0.88] }),
+      boxSpecToGeo({ w: 0.085, h: 0.64, d: 0.88, x: 0.275, y: 0.34, z: -0.02, r: 0.028, aoBottom: 0.72, tint: [0.98, 0.94, 0.88] }),
+      // 深胡桃木扶手盖板 + 展开式胡桃木茶歇/笔记本小桌板
+      boxSpecToGeo({ w: 0.092, h: 0.032, d: 0.84, x: -0.275, y: 0.67, z: -0.01, tint: [0.38, 0.23, 0.14] }),
+      boxSpecToGeo({ w: 0.092, h: 0.032, d: 0.84, x: 0.275, y: 0.67, z: -0.01, tint: [0.38, 0.23, 0.14] }),
+      boxSpecToGeo({ w: 0.33, h: 0.028, d: 0.24, x: 0.14, y: 0.715, z: 0.34, r: 0.01, tint: [0.42, 0.26, 0.16] }),
+      // 扶手前方无线充电槽、银色金属茶杯托环与发光智能座椅触控面板
+      boxSpecToGeo({ w: 0.064, h: 0.012, d: 0.13, x: -0.275, y: 0.69, z: 0.22, tint: [0.22, 0.24, 0.28] }),
+      cylSpecToGeo({ rt: 0.034, rb: 0.034, h: 0.016, x: 0.275, y: 0.69, z: 0.14, segs: 8 }),
+      boxSpecToGeo({ w: 0.056, h: 0.08, d: 0.12, x: -0.255, y: 0.72, z: 0.04, rz: -0.45, tint: [0.52, 0.92, 1.28] }),
+      // 左侧独立银色鹅颈阅读射灯杆与暖白灯头
+      cylSpecToGeo({ rt: 0.013, rb: 0.015, h: 0.28, x: -0.245, y: 0.98, z: -0.34, rx: 0.28, segs: 6 }),
+      boxSpecToGeo({ w: 0.042, h: 0.034, d: 0.065, x: -0.235, y: 1.11, z: -0.27, rx: 0.45, tint: [1.35, 1.25, 1.05] }),
     ])
     this.podShellMesh = new InstancedMesh(shellGeo, champagneMat, count)
 
-    const cushionGeo = roundedBoxGeometry(0.5, 0.14, 0.56, 0.04)
-    const backGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.48, 0.78, 0.12, 0.04).translate(0, 0.39, 0),
-      roundedBoxGeometry(0.36, 0.16, 0.14, 0.035).translate(0, 0.74, 0.03), // 宽体真皮头枕
+    // 菱格绗缝真皮坐垫 + 两侧大腿包裹侧翼
+    const cushionGeo = mergeBufferGeometries([
+      boxSpecToGeo({ w: 0.46, h: 0.13, d: 0.56, x: 0, y: 0, z: 0, r: 0.036, aoBottom: 0.76, tint: [1.04, 1.0, 0.96] }),
+      boxSpecToGeo({ w: 0.068, h: 0.15, d: 0.53, x: -0.21, y: 0.02, z: -0.01, tint: [0.82, 0.76, 0.72] }),
+      boxSpecToGeo({ w: 0.068, h: 0.15, d: 0.53, x: 0.21, y: 0.02, z: -0.01, tint: [0.82, 0.76, 0.72] }),
     ])
-    const legRestGeo = roundedBoxGeometry(0.46, 0.09, 0.42, 0.03).translate(0, -0.18, 0.16)
+    // 分段式人体工学真皮靠背 + 腰托枕 + 侧护翼 + 象牙白刺绣头枕软垫
+    const backGeo = mergeBufferGeometries([
+      boxSpecToGeo({ w: 0.46, h: 0.78, d: 0.11, x: 0, y: 0.39, z: 0, r: 0.038, aoBottom: 0.8, tint: [1.0, 0.98, 0.95] }),
+      boxSpecToGeo({ w: 0.38, h: 0.22, d: 0.045, x: 0, y: 0.22, z: 0.055, tint: [1.08, 1.02, 0.96] }), // 饱满腰托
+      boxSpecToGeo({ w: 0.072, h: 0.57, d: 0.13, x: -0.205, y: 0.38, z: 0.025, tint: [0.8, 0.75, 0.72] }),
+      boxSpecToGeo({ w: 0.072, h: 0.57, d: 0.13, x: 0.205, y: 0.38, z: 0.025, tint: [0.8, 0.75, 0.72] }),
+      boxSpecToGeo({ w: 0.34, h: 0.18, d: 0.075, x: 0, y: 0.73, z: 0.055, r: 0.028, tint: [1.95, 2.08, 2.22] }), // 象牙白头枕软枕
+    ])
+    // 加厚真皮电动腿托 + 金属翻转脚踏沿
+    const legRestGeo = mergeBufferGeometries([
+      boxSpecToGeo({ w: 0.45, h: 0.09, d: 0.4, x: 0, y: -0.18, z: 0.16, r: 0.024, tint: [1.0, 0.96, 0.92] }),
+      boxSpecToGeo({ w: 0.41, h: 0.035, d: 0.12, x: 0, y: -0.28, z: 0.35, tint: [0.55, 0.58, 0.62] }),
+    ])
 
     this.cushionMesh = new InstancedMesh(cushionGeo, leatherMat, count)
     this.backMesh = new InstancedMesh(backGeo, leatherMat, count)
@@ -351,7 +580,6 @@ export class BusinessCar {
     for (const m of [this.cushionMesh, this.backMesh, this.legRestMesh]) {
       m.instanceMatrix.setUsage(DynamicDrawUsage)
     }
-    // 车厢显隐由 computeVisibleCarIndices 统一裁剪，关闭子 InstancedMesh 默认包围球裁剪以杜绝变形/平躺后射线漏检
     for (const m of [this.podShellMesh, this.cushionMesh, this.backMesh, this.legRestMesh]) {
       m.frustumCulled = false
     }
@@ -367,7 +595,6 @@ export class BusinessCar {
 
         const machine = new BusinessSeatMachine()
         if (r === 2 && c === 0) {
-          // 演示一席默认半躺态
           machine.cycle()
           machine.progress = 0.5
         }
@@ -384,7 +611,7 @@ export class BusinessCar {
         this.dirty.add(idx)
         idx++
       }
-      // 1+2 碰撞：中央过道 x ∈ [-0.90, +0.36] 净宽 1.26m 畅通（同时兼容 x=0 风挡门洞直行与 BUSINESS_AISLE_X=-0.27 起身落点）
+      // 1+2 碰撞：中央过道 x ∈ [-0.90, +0.36] 净宽 1.26m 畅通
       shell.colliders.push(
         makeAabb(-1.23, 0.55, z, 0.33, 0.55, 0.46),
         makeAabb(0.99, 0.55, z, 0.63, 0.55, 0.46),
@@ -396,14 +623,17 @@ export class BusinessCar {
       if (m.instanceColor) m.instanceColor.needsUpdate = true
     }
 
-    const glassMesh = new Mesh(mergeBufferGeometries(glassGeos), mats.glass)
-    glassMesh.renderOrder = 2
+    this.metalMesh = new Mesh(mergeBufferGeometries(metalGeos), mats.metal)
+    this.glassMesh = new Mesh(mergeBufferGeometries(glassGeos), mats.glass)
+    this.glassMesh.renderOrder = 2
     shell.group.add(
       new Mesh(mergeBufferGeometries(wallGeos), mats.wallUpper),
       new Mesh(mergeBufferGeometries(darkGeos), mats.darkPanel),
-      new Mesh(mergeBufferGeometries(metalGeos), mats.metal),
+      this.metalMesh,
       new Mesh(mergeBufferGeometries(woodGeos), mats.wood),
-      glassMesh,
+      vipPlaqueMesh,
+      this.cabBackdropMesh,
+      this.glassMesh,
       this.podShellMesh,
       this.cushionMesh,
       this.backMesh,
@@ -420,6 +650,20 @@ export class BusinessCar {
       colliders: shell.colliders,
     }
     this.update(0)
+  }
+
+  /** 当 01 车司机室被激活时自动隐藏远端防漏光背板，直视司机室仪表盘与前方铁轨；01 车裁剪时开启背板防止透出车外天空。 */
+  setCabVisible(cabVisible: boolean): void {
+    this.cabBackdropMesh.visible = !cabVisible
+  }
+
+  /** 远距通过台走廊 LOD：玩家位于 05 车客室（z < 7.0）隔门远望时，保留墙顶/地毯/胡桃木造型/VIP门牌/双色舱壳与真皮靠背，裁剪低矮坐垫/腿托/侧玻璃细件，省 4 Draw Calls。 */
+  setDistantLod(distant: boolean): void {
+    const showDetail = !distant
+    this.cushionMesh.visible = showDetail
+    this.legRestMesh.visible = showDetail
+    this.glassMesh.visible = showDetail
+    this.metalMesh.visible = showDetail
   }
 
   get pickMeshes(): {
@@ -692,16 +936,17 @@ export class DriverCab {
     const redGeos: BufferGeometry[] = []
     const glassGeos: BufferGeometry[] = []
 
-    // 地板 + 顶棚
+    // 地板（顶棚并入 wallGeos 省 1 Draw Call）
     const floor = new Mesh(
       boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: -0.05, z: centerZ, tint: [0.65, 0.68, 0.72] }),
       mats.floor,
     )
-    const ceiling = new Mesh(
-      boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: H + 0.05, z: centerZ, tint: [0.82, 0.84, 0.88] }),
-      mats.ceiling,
+    wallGeos.push(
+      boxSpecToGeo({ w: W * 2, h: 0.1, d: len, x: 0, y: H + 0.05, z: centerZ, tint: [0.84, 0.86, 0.9] }),
+      // 前挡风玻璃上方遮阳楣封板（与顶棚闭合不漏缝）
+      boxSpecToGeo({ w: W * 2.04, h: 0.34, d: 0.65, x: 0, y: H - 0.14, z: 38.48 }),
     )
-    group.add(floor, ceiling)
+    group.add(floor)
 
     // 侧墙 + 侧三角观察窗 + 倾斜流线前挡风玻璃（正前方视野完全通透，直视 350km/h 铁轨！）
     for (const side of [-1, 1] as const) {
@@ -722,10 +967,11 @@ export class DriverCab {
 
     // 倾斜大视野前挡风玻璃 + 车头鼻锥上沿罩
     glassGeos.push(
-      boxSpecToGeo({ w: W * 1.92, h: 1.25, d: 0.025, x: 0, y: 1.52, z: 38.55, rx: -0.44 }),
+      boxSpecToGeo({ w: W * 1.92, h: 1.28, d: 0.025, x: 0, y: 1.52, z: 38.55, rx: -0.44 }),
     )
     darkGeos.push(
       boxSpecToGeo({ w: W * 2.04, h: 0.92, d: 0.45, x: 0, y: 0.46, z: 38.82, r: 0.04 }),
+      boxSpecToGeo({ w: W * 1.96, h: 0.16, d: 0.28, x: 0, y: 2.08, z: 38.32, r: 0.02 }),
       // 环抱式司机操纵台主体
       boxSpecToGeo({ w: 2.88, h: 0.78, d: 0.82, x: 0, y: 0.42, z: 37.95, r: 0.04 }),
       boxSpecToGeo({ w: 2.82, h: 0.26, d: 0.46, x: 0, y: 0.94, z: 38.18, rx: 0.28, r: 0.03 }),

@@ -547,6 +547,7 @@ export function buildMaterials(textureScale: number): MaterialLibrary {
       emissive: 0xffdfad,
       emissiveIntensity: 1.1,
       roughness: 0.32,
+      vertexColors: true,
     }),
     stripDim: new MeshStandardMaterial({
       color: 0xe2ddd0,

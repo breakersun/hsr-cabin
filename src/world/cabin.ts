@@ -66,6 +66,7 @@ export interface CabinBuildOptions {
 export interface CabinParts {
   group: Group
   colliders: AABB[]
+  liveryMesh: Mesh
   stripsMat: MeshStandardMaterial
   floorGuideMat: MeshStandardMaterial
   floorGuideMesh: Mesh
@@ -497,15 +498,38 @@ export function buildCabin(
       lowerSpecs.push({ w: 0.88, h: 0.56, d: 0.04, x: 0, y: 0.28, z: z + end * 0.02, aoBottom: 0.7 })
     }
 
-    // 风挡橡胶波纹褶皱环
-    const ringCount = openGangways ? 2 : 5
-    for (let k = 0; k < ringCount; k++) {
-      const bz = z + end * (0.14 + k * 0.18)
+    // 风挡橡胶波纹褶皱环 + 多车厢全封闭遮光风挡外罩与不锈钢渡板（彻底杜绝车厢连接处漏天光/透明穿帮）
+    if (openGangways) {
+      const gz = z + end * 0.2
       darkSpecs.push(
-        { w: 0.12, h: 2.15, d: 0.1, x: -0.68, y: 1.07, z: bz, r: 0.025 },
-        { w: 0.12, h: 2.15, d: 0.1, x: 0.68, y: 1.07, z: bz, r: 0.025 },
-        { w: 1.5, h: 0.12, d: 0.1, x: 0, y: 2.16, z: bz, r: 0.025 },
+        // 外层连续密封风挡侧壁与顶罩（跨越 z = ±11.27..±11.73，完全覆盖 05车 与 04/06车 接缝）
+        { w: 0.1, h: 2.22, d: 0.48, x: -0.68, y: 1.11, z: gz },
+        { w: 0.1, h: 2.22, d: 0.48, x: 0.68, y: 1.11, z: gz },
+        { w: 1.52, h: 0.14, d: 0.48, x: 0, y: 2.18, z: gz },
       )
+      for (let k = 0; k < 4; k++) {
+        const bz = z + end * (0.06 + k * 0.1)
+        darkSpecs.push(
+          { w: 0.13, h: 2.12, d: 0.055, x: -0.62, y: 1.06, z: bz, r: 0.018 },
+          { w: 0.13, h: 2.12, d: 0.055, x: 0.62, y: 1.06, z: bz, r: 0.018 },
+          { w: 1.38, h: 0.1, d: 0.055, x: 0, y: 2.09, z: bz, r: 0.018 },
+        )
+      }
+      // 铰接防滑不锈钢风挡渡板与两侧渡板护手
+      trimSpecs.push(
+        { w: 1.18, h: 0.016, d: 0.48, x: 0, y: 0.006, z: gz, r: 0.004 },
+        { w: 0.035, h: 0.96, d: 0.035, x: -0.57, y: 1.05, z: gz, r: 0.012 },
+        { w: 0.035, h: 0.96, d: 0.035, x: 0.57, y: 1.05, z: gz, r: 0.012 },
+      )
+    } else {
+      for (let k = 0; k < 5; k++) {
+        const bz = z + end * (0.14 + k * 0.18)
+        darkSpecs.push(
+          { w: 0.12, h: 2.15, d: 0.1, x: -0.68, y: 1.07, z: bz, r: 0.025 },
+          { w: 0.12, h: 2.15, d: 0.1, x: 0.68, y: 1.07, z: bz, r: 0.025 },
+          { w: 1.5, h: 0.12, d: 0.1, x: 0, y: 2.16, z: bz, r: 0.025 },
+        )
+      }
     }
 
     if (!openGangways) {
@@ -589,14 +613,15 @@ export function buildCabin(
     ceilingFixtureGeos.push(cylSpecToGeo({ rt: 0.075, rb: 0.075, h: 0.018, x: 0, y: H - 0.026, z: fz, segs: 12 }))
   }
 
-  const stripDimSpecs: BoxSpec[] = [
-    { w: 1.15, h: 0.028, d: 0.18, x: 0, y: H - 0.018, z: 10.3, r: 0.01 },
-    { w: 1.15, h: 0.028, d: 0.18, x: 0, y: H - 0.018, z: -10.3, r: 0.01 },
-  ]
+  // 通过台柔光灯带并入 stripOn 批次（顶点压暗色温，省 1 Draw Call）
+  stripOnSpecs.push(
+    { w: 1.15, h: 0.028, d: 0.18, x: 0, y: H - 0.018, z: 10.3, r: 0.01, tint: [0.68, 0.66, 0.62] },
+    { w: 1.15, h: 0.028, d: 0.18, x: 0, y: H - 0.018, z: -10.3, r: 0.01, tint: [0.68, 0.66, 0.62] },
+  )
   if (!openGangways) {
-    stripDimSpecs.push(
-      { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: 13.4 },
-      { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: -13.4 },
+    stripOnSpecs.push(
+      { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: 13.4, tint: [0.58, 0.56, 0.52] },
+      { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: -13.4, tint: [0.58, 0.56, 0.52] },
     )
   }
 
@@ -653,14 +678,13 @@ export function buildCabin(
     )
   }
 
-  // ---- 7. 按材质分组一次性合批（传入共享桶时把墙板/立柱/顶棚同纹理批次一并合批，直降 9 Draw Calls）----
+  // ---- 7. 按材质分组一次性合批（传入共享桶时把墙板/立柱/顶棚同纹理批次一并合批，直降 10 Draw Calls）----
   const livery = mergedBoxMesh(liverySpecs, mats.livery)
   const stripsMat = mats.stripOn
   const stripOn = mergedBoxMesh(stripOnSpecs, stripsMat)
-  const stripDim = mergedBoxMesh(stripDimSpecs, mats.stripDim)
   const screens = mergedBoxMesh(screenSpecs, screenCtrl.mat)
 
-  group.add(livery, stripOn, stripDim, screens)
+  group.add(livery, stripOn, screens)
 
   const darkGeos = [...darkSpecs.map(boxSpecToGeo), ...ceilingFixtureGeos]
   if (buckets) {
@@ -697,6 +721,7 @@ export function buildCabin(
   return {
     group,
     colliders,
+    liveryMesh: livery,
     stripsMat,
     floorGuideMat,
     floorGuideMesh: floorGuide,

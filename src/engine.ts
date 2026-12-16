@@ -79,7 +79,7 @@ export class Engine {
     this.renderer.setPixelRatio(this.currentDpr)
     this.renderer.setSize(window.innerWidth, window.innerHeight, false)
     const initAspect = window.innerWidth / Math.max(1, window.innerHeight)
-    this.camera = new PerspectiveCamera(computePortraitAwareFov(initAspect), initAspect, 0.05, 400)
+    this.camera = new PerspectiveCamera(computePortraitAwareFov(initAspect), initAspect, 0.06, 900)
     // 姿态约定：与 Player.applyToCamera 的欧拉一致（YXZ），并显式钉住 up，
     // 保证出生与运行全程「抬头=天花板、低头=地板」。
     this.camera.rotation.order = 'YXZ'

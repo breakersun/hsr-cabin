@@ -21,7 +21,7 @@ import {
 import { makeAabb, type AABB } from '../physics/collision'
 import { BackrestMachine, SeatRowRotationMachine, TrayMachine } from '../interaction/machines'
 import type { MaterialLibrary } from './materials'
-import { mergeBufferGeometries, roundedBoxGeometry } from './geo'
+import { mergeBufferGeometries, roundedBoxGeometry, type SharedStaticBuckets } from './geo'
 
 export const SEAT = {
   rows: 12,
@@ -87,7 +87,7 @@ export class SeatRows {
   private highlightColor = new Color(1.55, 1.32, 0.88)
   private normalColor = new Color(1, 1, 1)
 
-  constructor(mats: MaterialLibrary, public shadows: boolean) {
+  constructor(mats: MaterialLibrary, public shadows: boolean, buckets?: SharedStaticBuckets) {
     const n = SEAT.rows * 5
 
     // 1. 铝合金悬臂支架 + 底部承重横梁 + 后排脚踏横杆 + 座间充电插座盒
@@ -99,27 +99,27 @@ export class SeatRows {
       new BoxGeometry(0.065, 0.075, 0.08).translate(0.18, 0.23, -0.1), // 座下五孔/USB 电源盒
     ])
 
-    // 2. 圆角瀑布座垫 + 两侧大腿微包覆侧翼
+    // 2. 圆角瀑布座垫 + 两侧大腿微包覆侧翼（主轮廓保留平滑圆角，内嵌细条用精简盒体直降 1.5 万面）
     const cushionGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.425, 0.096, 0.465, 0.036, 2),
-      roundedBoxGeometry(0.058, 0.032, 0.39, 0.015, 1).translate(-0.175, 0.046, -0.02),
-      roundedBoxGeometry(0.058, 0.032, 0.39, 0.015, 1).translate(0.175, 0.046, -0.02),
+      roundedBoxGeometry(0.425, 0.096, 0.465, 0.036, 1),
+      new BoxGeometry(0.054, 0.03, 0.38).translate(-0.175, 0.046, -0.02),
+      new BoxGeometry(0.054, 0.03, 0.38).translate(0.175, 0.046, -0.02),
     ])
 
     // 3. 人体工学腰托靠背 + 两侧肩部侧翼包覆（铰点在局部原点）
     const backGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.41, 0.67, 0.082, 0.032, 2).translate(0, 0.335, 0),
+      roundedBoxGeometry(0.41, 0.67, 0.082, 0.032, 1).translate(0, 0.335, 0),
       // 腰托微凸垫
-      roundedBoxGeometry(0.34, 0.19, 0.028, 0.014, 1).translate(0, 0.18, 0.042),
+      new BoxGeometry(0.33, 0.18, 0.026).translate(0, 0.18, 0.042),
       // 左右侧翼包覆条
-      roundedBoxGeometry(0.056, 0.48, 0.042, 0.016, 1).translate(-0.172, 0.37, 0.032),
-      roundedBoxGeometry(0.056, 0.48, 0.042, 0.016, 1).translate(0.172, 0.37, 0.032),
+      new BoxGeometry(0.052, 0.47, 0.038).translate(-0.172, 0.37, 0.032),
+      new BoxGeometry(0.052, 0.47, 0.038).translate(0.172, 0.37, 0.032),
     ])
 
     // 4. 白色织物头枕巾 + 靠背网袋内容物（露出一角的《旅途杂志》、安全须知折页与清洁袋，0 新增 Draw Call！）
     const headGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.31, 0.17, 0.106, 0.026, 2).translate(0, 0.66, 0.018),
-      roundedBoxGeometry(0.28, 0.11, 0.022, 0.01, 1).translate(0, 0.63, -0.044), // 背面垂片
+      roundedBoxGeometry(0.31, 0.17, 0.106, 0.026, 1).translate(0, 0.66, 0.018),
+      new BoxGeometry(0.28, 0.11, 0.02).translate(0, 0.63, -0.044), // 背面垂片
       // 网袋内露出一角的《旅途杂志》与安全须知折页
       new BoxGeometry(0.145, 0.12, 0.008).rotateZ(0.07).translate(-0.075, 0.31, -0.055),
       new BoxGeometry(0.11, 0.105, 0.006).rotateZ(-0.05).translate(0.072, 0.305, -0.056),
@@ -127,22 +127,22 @@ export class SeatRows {
 
     // 5. 椅背背面护板 + 小桌板旋转锁扣 + 弹性杂物网袋 + 扶手起身握把
     const pocketGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.35, 0.23, 0.026, 0.01, 1).translate(0, 0.22, -0.048), // 下部网袋
+      new BoxGeometry(0.34, 0.225, 0.024).translate(0, 0.22, -0.048), // 下部网袋
       new BoxGeometry(0.33, 0.018, 0.034).translate(0, 0.335, -0.052), // 网袋上沿压条
       new BoxGeometry(0.046, 0.024, 0.024).translate(0, 0.545, -0.052), // 小桌板旋转锁扣
-      roundedBoxGeometry(0.24, 0.026, 0.025, 0.01, 1).translate(0, 0.72, -0.042), // 椅顶辅助握槽
+      new BoxGeometry(0.23, 0.024, 0.024).translate(0, 0.72, -0.042), // 椅顶辅助握槽
     ])
 
     // 6. 圆角小桌板（含左右双铰链金属感连杆，铰点在局部原点）
     const trayGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.345, 0.235, 0.018, 0.02, 2).translate(0, -0.125, 0),
+      roundedBoxGeometry(0.345, 0.235, 0.018, 0.02, 1).translate(0, -0.125, 0),
       new BoxGeometry(0.016, 0.09, 0.014).translate(-0.135, -0.04, 0.008),
       new BoxGeometry(0.016, 0.09, 0.014).translate(0.135, -0.04, 0.008),
     ])
 
     // 7. 圆弧流线型扶手
     const armGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.052, 0.044, 0.37, 0.018, 2),
+      roundedBoxGeometry(0.052, 0.044, 0.37, 0.018, 1),
       new BoxGeometry(0.038, 0.17, 0.07).translate(0, -0.095, -0.12), // 扶手后支臂
     ])
     const armCount = SEAT.rows * 7
@@ -156,7 +156,7 @@ export class SeatRows {
     const pedalGeo = roundedBoxGeometry(0.095, 0.048, 0.15, 0.012, 1)
     this.pedalMesh = new InstancedMesh(pedalGeo, mats.metal, SEAT.rows * 2)
 
-    const legs = new InstancedMesh(legGeo, mats.seatFrame, n)
+    const legs = buckets ? null : new InstancedMesh(legGeo, mats.seatFrame, n)
     this.cushionMesh = new InstancedMesh(cushionGeo, mats.seatFabric, n)
     this.backMesh = new InstancedMesh(backGeo, mats.seatFabric, n)
     this.headMesh = new InstancedMesh(headGeo, mats.headrest, n)
@@ -166,15 +166,16 @@ export class SeatRows {
 
     this.pedalMesh.frustumCulled = false
     this.group.add(benchShadows, this.pedalMesh)
-    for (const m of [
-      legs,
+    const instancedList = [
       this.cushionMesh,
       this.backMesh,
       this.headMesh,
       this.pocketMesh,
       this.trayMesh,
       this.armsMesh,
-    ]) {
+    ]
+    if (legs) instancedList.unshift(legs)
+    for (const m of instancedList) {
       m.castShadow = shadows
       m.receiveShadow = shadows
       m.frustumCulled = false
@@ -218,8 +219,12 @@ export class SeatRows {
       for (let col = 0; col < 5; col++) {
         const x = col < 3 ? (SEAT.xTriple[col] ?? 0) : (SEAT.xDouble[col - 3] ?? 0)
         const idx = row * 5 + col
-        this.mStatic.compose(this.pos.set(x, 0, z), this.quat, this.scaleOne)
-        legs.setMatrixAt(idx, this.mStatic)
+        if (buckets) {
+          buckets.darkPanel.push(legGeo.clone().translate(x, 0, z))
+        } else if (legs) {
+          this.mStatic.compose(this.pos.set(x, 0, z), this.quat, this.scaleOne)
+          legs.setMatrixAt(idx, this.mStatic)
+        }
 
         const tray = new TrayMachine()
         if ((row === 3 && col === 0) || (row === 7 && col === 4)) {
@@ -262,7 +267,7 @@ export class SeatRows {
         makeAabb(1.145, 0.48, zc, 0.5, 0.48, 0.39), // 双连座 x∈[0.645, 1.645]
       )
     }
-    legs.instanceMatrix.needsUpdate = true
+    if (legs) legs.instanceMatrix.needsUpdate = true
     this.pedalMesh.instanceMatrix.needsUpdate = true
     benchShadows.instanceMatrix.needsUpdate = true
 

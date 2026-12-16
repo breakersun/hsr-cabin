@@ -300,25 +300,19 @@ export class Interior {
     this.buildBoiler(mats, darkGeos, porcelainGeos, glassGeos, signAtlasGeos)
     this.collectCabinMicroProps(metalGeos, darkGeos, porcelainGeos)
 
-    // 4 个可交互行李架空位（点击放上/取下随身拉杆箱）
+    // 4 个可交互行李架空位（点击放上/取下随身拉杆箱；视觉衬垫并入 woodGeos，射线拾取盒设 material.visible=false 省 1 Draw Call）
     const slotDefs: { side: -1 | 1; z: number; label: string; hex: number }[] = [
       { side: 1, z: 5.4, label: '右行李架 3-4排空位', hex: 0xc98a4b },
       { side: -1, z: 3.8, label: '左行李架 5排空位', hex: 0x3b6e8c },
       { side: 1, z: 2.5, label: '右行李架 6-7排空位', hex: 0x8f3a3a },
       { side: -1, z: -1.1, label: '左行李架 10排空位', hex: 0x456b52 },
     ]
-    const slotMarkerGeo = roundedBoxGeometry(0.32, 0.024, 0.48, 0.01, 1)
-    const slotMarkerMat = new MeshStandardMaterial({
-      color: 0xc9a15a,
-      emissive: 0xc9a15a,
-      emissiveIntensity: 0.25,
-      transparent: true,
-      opacity: 0.55,
-      roughness: 0.4,
-    })
+    const slotMarkerGeo = new BoxGeometry(0.32, 0.024, 0.48)
+    const slotMarkerMat = new MeshBasicMaterial({ visible: false })
     this.disposables.push(slotMarkerMat)
     this.luggageSlotMesh = new InstancedMesh(slotMarkerGeo, slotMarkerMat, slotDefs.length)
     slotDefs.forEach((def, idx) => {
+      woodGeos.push(boxSpecToGeo({ w: 0.3, h: 0.012, d: 0.46, x: def.side * 1.32, y: 1.896, z: def.z }))
       const bagInstanceId = luggageInstances.length
       luggageInstances.push({
         x: def.side * 1.32,
@@ -361,8 +355,8 @@ export class Interior {
     if (this.bagsMesh.instanceColor) this.bagsMesh.instanceColor.needsUpdate = true
     this.group.add(this.bagsMesh)
 
-    // 统一按材质提交合并静态网格（合并 cabin + interior 后仅 9 个静态批次）
-    const racks = new Mesh(mergeBufferGeometries(rackGeos), mats.luggageRack)
+    // 统一按材质提交合并静态网格（行李架同属拉丝铝材直接并入 metalGeos，再省 1 Draw Call）
+    for (const g of rackGeos) metalGeos.push(g)
     const walls = new Mesh(mergeBufferGeometries(wallGeos), mats.wallUpper)
     const metals = new Mesh(mergeBufferGeometries(metalGeos), mats.metal)
     const darks = new Mesh(mergeBufferGeometries(darkGeos), mats.darkPanel)
@@ -377,7 +371,7 @@ export class Interior {
     const signs = new Mesh(mergeBufferGeometries(signAtlasGeos), signAtlasMat)
 
     for (const m of [walls, metals, darks, woods, porcelains]) m.receiveShadow = true
-    this.group.add(racks, walls, metals, darks, woods, porcelains, reds, glasses, signs)
+    this.group.add(walls, metals, darks, woods, porcelains, reds, glasses, signs)
 
     this.steamTex = steamTexture()
     this.disposables.push(this.steamTex)

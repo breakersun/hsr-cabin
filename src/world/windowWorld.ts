@@ -227,7 +227,9 @@ function riverWaterTexture(scale: number): CanvasTexture {
   return tex(c, 5, 3)
 }
 
-/** 四层大气透视远山与喀斯特/江南层峦剪影（首尾高度严格闭合，彻底消除接缝跳变！） */
+const HILL_PERIOD = 340
+
+/** 五层大气透视连绵群山纹理（尖峰山脊 + 鞍部云雾渐变 + 底部地平线柔化羽化，首尾 2π 严格周期闭合，360° 环绕零断口！） */
 function mountainsTexture(scale: number): CanvasTexture {
   const w = Math.max(512, Math.round(1024 * scale))
   const h = Math.max(128, Math.round(256 * scale))
@@ -235,31 +237,53 @@ function mountainsTexture(scale: number): CanvasTexture {
   ctx.clearRect(0, 0, w, h)
 
   const layers = [
-    { color: 'rgba(154, 178, 202, 0.62)', base: 0.56, a1: 0.14, a2: 0.08, a3: 0.04, phase: 0.3 },
-    { color: 'rgba(122, 150, 178, 0.78)', base: 0.68, a1: 0.13, a2: 0.07, a3: 0.05, phase: 1.7 },
-    { color: 'rgba(92, 122, 148, 0.9)', base: 0.79, a1: 0.11, a2: 0.06, a3: 0.035, phase: 3.1 },
-    { color: 'rgba(66, 94, 112, 0.98)', base: 0.88, a1: 0.08, a2: 0.05, a3: 0.025, phase: 4.6 },
+    { topCol: 'rgba(164, 188, 214, 0.52)', botCol: 'rgba(186, 204, 222, 0.28)', ridgeCol: 'rgba(210, 226, 242, 0.35)', base: 0.58, amp: 0.24, f1: 2, f2: 5, f3: 11, phase: 0.4 },
+    { topCol: 'rgba(128, 156, 186, 0.72)', botCol: 'rgba(158, 182, 204, 0.46)', ridgeCol: 'rgba(182, 205, 226, 0.32)', base: 0.67, amp: 0.22, f1: 3, f2: 7, f3: 13, phase: 1.6 },
+    { topCol: 'rgba(94, 126, 154, 0.86)', botCol: 'rgba(128, 156, 176, 0.65)', ridgeCol: 'rgba(148, 178, 200, 0.28)', base: 0.75, amp: 0.19, f1: 4, f2: 9, f3: 17, phase: 2.9 },
+    { topCol: 'rgba(68, 100, 118, 0.94)', botCol: 'rgba(96, 124, 132, 0.82)', ridgeCol: 'rgba(116, 148, 158, 0.24)', base: 0.82, amp: 0.15, f1: 5, f2: 11, f3: 19, phase: 4.2 },
+    { topCol: 'rgba(54, 82, 74, 0.98)', botCol: 'rgba(78, 104, 72, 0.94)', ridgeCol: 'rgba(98, 128, 102, 0.2)', base: 0.89, amp: 0.11, f1: 6, f2: 13, f3: 23, phase: 5.5 },
   ]
+
+  const steps = 160
   for (const L of layers) {
-    ctx.fillStyle = L.color
+    const grad = ctx.createLinearGradient(0, h * (L.base - L.amp), 0, h)
+    grad.addColorStop(0, L.topCol)
+    grad.addColorStop(0.68, L.botCol)
+    grad.addColorStop(0.92, L.botCol)
+    grad.addColorStop(1, 'rgba(90, 118, 76, 0)')
+    ctx.fillStyle = grad
+
+    const pts: [number, number][] = []
     ctx.beginPath()
     ctx.moveTo(0, h)
-    const steps = 96
     for (let s = 0; s <= steps; s++) {
       const u = s / steps
       const ang = u * Math.PI * 2
-      // 周期谐波叠加：u=0 与 u=1 精确相等，保证无限循环无硬切口
-      const dh =
-        Math.sin(ang * 2 + L.phase) * L.a1 +
-        Math.sin(ang * 5 - L.phase * 1.3) * L.a2 +
-        Math.cos(ang * 11 + L.phase * 0.7) * L.a3
-      ctx.lineTo(u * w, h * (L.base - Math.abs(dh)))
+      // 锐利山脊包络 (1 - |sin|) + 连绵次级山峦谐波，告别单调圆包且严格周期无缝闭合
+      const r1 = 1 - Math.abs(Math.sin(ang * L.f1 + L.phase))
+      const r2 = 1 - Math.abs(Math.sin(ang * L.f2 - L.phase * 1.3))
+      const wave = 0.5 + 0.5 * Math.cos(ang * L.f3 + L.phase * 0.7)
+      const elev = (r1 * 0.56 + r2 * 0.29 + wave * 0.15) * L.amp
+      const px = u * w
+      const py = h * (L.base - elev)
+      pts.push([px, py])
+      ctx.lineTo(px, py)
     }
     ctx.lineTo(w, h)
     ctx.closePath()
     ctx.fill()
+
+    // 山脊迎光天际亮边，增强层峦立体纵深感
+    ctx.strokeStyle = L.ridgeCol
+    ctx.lineWidth = Math.max(1, h / 140)
+    ctx.beginPath()
+    pts.forEach(([px, py], idx) => {
+      if (idx === 0) ctx.moveTo(px, py)
+      else ctx.lineTo(px, py)
+    })
+    ctx.stroke()
   }
-  return tex(c, 2, 1)
+  return tex(c, 3, 1)
 }
 
 /** 夜间远中景万家灯火、高架车流灯带与城市霓虹窗格 */
@@ -437,9 +461,9 @@ export class WindowWorld {
   private portalZ = 220
 
   // 动态地貌混合权重 0..1
-  private wWater = 0.25
+  private wWater = 0.32
   private wBridge = 0
-  private wHills = 0.15
+  private wHills = 0.54
   private wWind = 0
   private wCity = 0
 
@@ -466,7 +490,6 @@ export class WindowWorld {
   private townMesh: Mesh
 
   private poleMesh: InstancedMesh
-  private wireMesh: Mesh
   private pierMesh: InstancedMesh
   private bridgeMesh: InstancedMesh
   private barrierMesh: InstancedMesh
@@ -517,10 +540,11 @@ export class WindowWorld {
     this.skyTex.minFilter = LinearFilter
     this.skyTex.magFilter = LinearFilter
     this.disposables.push(this.skyTex)
-    this.skyMat = new MeshBasicMaterial({ map: this.skyTex, side: BackSide, fog: false })
+    this.skyMat = new MeshBasicMaterial({ map: this.skyTex, side: BackSide, fog: false, depthWrite: false })
     this.disposables.push(this.skyMat)
-    const dome = new Mesh(new CylinderGeometry(185, 185, 130, 28, 1, true), this.skyMat)
-    dome.position.y = 32
+    const dome = new Mesh(new CylinderGeometry(560, 560, 360, 36, 1, true), this.skyMat)
+    dome.position.y = 82
+    dome.renderOrder = -2
     this.group.add(dome)
 
     // ---- 2. 双线高架箱梁护栏 + 本线/邻线无砟轨道板 + 连续钢轨（兼容司机室正前方双轨高速视野）----
@@ -530,48 +554,54 @@ export class WindowWorld {
     this.disposables.push(this.trackMat)
     // 左侧并行二线高铁无砟轨道面（x = -4.15）+ 本线无砟轨道面（x = 0，司机室正前方可见）
     const trackSlabGeo = mergeBufferGeometries([
-      new PlaneGeometry(3.6, 460).rotateX(-Math.PI / 2).translate(-4.15, -0.88, 0),
-      new PlaneGeometry(3.6, 460).rotateX(-Math.PI / 2).translate(0.4, -0.88, 0),
+      new PlaneGeometry(3.6, 560).rotateX(-Math.PI / 2).translate(-4.15, -0.88, 0),
+      new PlaneGeometry(3.6, 560).rotateX(-Math.PI / 2).translate(0.4, -0.88, 0),
     ])
     this.group.add(new Mesh(trackSlabGeo, this.trackMat))
 
-    this.viaductMat = new MeshStandardMaterial({ color: 0x97999c, roughness: 0.78, metalness: 0.12 })
+    // 高架箱梁、4 根亮银无缝长钢轨与 4 根接触网导线合并为单一顶点着色网格（省 2 Draw Calls）
+    this.viaductMat = new MeshStandardMaterial({ roughness: 0.58, metalness: 0.35, vertexColors: true })
     this.disposables.push(this.viaductMat)
-    const viaductGeo = mergeBufferGeometries([
-      // 右侧低矮桥面侧缘挡坎（顶高 y = -0.52，远低于窗台 0.78，绝不挡景）
-      new BoxGeometry(0.22, 0.42, 460).translate(2.75, -0.73, 0),
-      // 左侧双线外缘低矮挡坎（x = -6.35，顶高 y = -0.52）
-      new BoxGeometry(0.24, 0.42, 460).translate(-6.35, -0.73, 0),
-      // 箱梁腹板下沿
-      new BoxGeometry(9.3, 1.35, 460).translate(-1.8, -1.62, 0),
+    const tintGeo = (g: BufferGeometry, r: number, gr: number, b: number): BufferGeometry => {
+      const cnt = g.attributes.position!.count
+      const arr = new Float32Array(cnt * 3)
+      for (let i = 0; i < cnt; i++) {
+        arr[i * 3] = r
+        arr[i * 3 + 1] = gr
+        arr[i * 3 + 2] = b
+      }
+      g.setAttribute('color', new BufferAttribute(arr, 3))
+      return g
+    }
+    const viaductAndRailGeo = mergeBufferGeometries([
+      tintGeo(new BoxGeometry(0.22, 0.42, 560).translate(2.75, -0.73, 0), 0.59, 0.6, 0.61),
+      tintGeo(new BoxGeometry(0.24, 0.42, 560).translate(-6.35, -0.73, 0), 0.59, 0.6, 0.61),
+      tintGeo(new BoxGeometry(9.3, 1.35, 560).translate(-1.8, -1.62, 0), 0.54, 0.55, 0.57),
+      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(-3.43, -0.81, 0), 0.84, 0.88, 0.92),
+      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(-4.87, -0.81, 0), 0.84, 0.88, 0.92),
+      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(-0.72, -0.81, 0), 0.84, 0.88, 0.92),
+      tintGeo(new BoxGeometry(0.08, 0.12, 560).translate(0.72, -0.81, 0), 0.84, 0.88, 0.92),
+      tintGeo(new BoxGeometry(0.018, 0.018, 460).translate(0.1, 4.42, 0), 0.24, 0.26, 0.3),
+      tintGeo(new BoxGeometry(0.016, 0.016, 460).translate(0.1, 5.12, 0), 0.24, 0.26, 0.3),
+      tintGeo(new BoxGeometry(0.018, 0.018, 460).translate(-4.15, 4.42, 0), 0.24, 0.26, 0.3),
+      tintGeo(new BoxGeometry(0.016, 0.016, 460).translate(-4.15, 5.12, 0), 0.24, 0.26, 0.3),
     ])
-    this.group.add(new Mesh(viaductGeo, this.viaductMat))
+    this.group.add(new Mesh(viaductAndRailGeo, this.viaductMat))
 
-    // 邻线 + 本线共 4 根亮银无缝长钢轨（司机室正前方直视双轨呼啸延伸）
-    const railMat = new MeshStandardMaterial({ color: 0xc8d0d8, roughness: 0.25, metalness: 0.9 })
-    this.disposables.push(railMat)
-    const railGeo = mergeBufferGeometries([
-      new BoxGeometry(0.08, 0.12, 460).translate(-3.43, -0.81, 0),
-      new BoxGeometry(0.08, 0.12, 460).translate(-4.87, -0.81, 0),
-      new BoxGeometry(0.08, 0.12, 460).translate(-0.72, -0.81, 0),
-      new BoxGeometry(0.08, 0.12, 460).translate(0.72, -0.81, 0),
-    ])
-    this.group.add(new Mesh(railGeo, railMat))
-
-    // ---- 3. 连续闭合大地平面 + 宽阔江河水面 + 日落/夜色水面波光反光带 ----
+    // ---- 3. 连续闭合大地平面（延展至 960m 直抵远山脚下）+ 宽阔江河水面 + 日落/夜色波光反光带 ----
     const terrTex = richTerrainTexture(textureScale)
     this.disposables.push(terrTex)
     this.terrainMat = new MeshBasicMaterial({ map: terrTex })
     this.disposables.push(this.terrainMat)
-    const leftGround = new PlaneGeometry(168, 560)
+    const leftGround = new PlaneGeometry(420, 960)
       .rotateX(-Math.PI / 2)
-      .rotateZ(-0.024)
-      .translate(-90, -5.8, 0)
-    const rightGround = new PlaneGeometry(172, 560)
+      .rotateZ(-0.014)
+      .translate(-216, -5.8, 0)
+    const rightGround = new PlaneGeometry(420, 960)
       .rotateX(-Math.PI / 2)
-      .rotateZ(0.024)
-      .translate(88, -5.8, 0)
-    const underBridgeGround = new PlaneGeometry(14, 560).rotateX(-Math.PI / 2).translate(-2, -7.8, 0)
+      .rotateZ(0.014)
+      .translate(212, -5.8, 0)
+    const underBridgeGround = new PlaneGeometry(16, 960).rotateX(-Math.PI / 2).translate(-2, -7.8, 0)
     this.group.add(new Mesh(mergeBufferGeometries([leftGround, rightGround, underBridgeGround]), this.terrainMat))
 
     const waterTex = riverWaterTexture(textureScale)
@@ -582,7 +612,7 @@ export class WindowWorld {
       opacity: 0.25,
     })
     this.disposables.push(this.waterMat)
-    const waterGeo = new PlaneGeometry(355, 560).rotateX(-Math.PI / 2).translate(0, -5.2, 0)
+    const waterGeo = new PlaneGeometry(840, 960).rotateX(-Math.PI / 2).translate(0, -5.2, 0)
     this.waterMesh = new Mesh(waterGeo, this.waterMat)
     this.group.add(this.waterMesh)
 
@@ -596,55 +626,56 @@ export class WindowWorld {
     })
     this.disposables.push(this.waterShimmerMat)
     const shimmerGeo = mergeBufferGeometries([
-      new PlaneGeometry(130, 34).rotateX(-Math.PI / 2).translate(78, -5.05, 0),
-      new PlaneGeometry(130, 34).rotateX(-Math.PI / 2).translate(-78, -5.05, 0),
+      new PlaneGeometry(220, 42).rotateX(-Math.PI / 2).translate(120, -5.05, 0),
+      new PlaneGeometry(220, 42).rotateX(-Math.PI / 2).translate(-120, -5.05, 0),
     ])
     this.waterShimmerMesh = new Mesh(shimmerGeo, this.waterShimmerMat)
     this.waterShimmerMesh.visible = false
     this.group.add(this.waterShimmerMesh)
 
-    // ---- 4. 远景多层大气山脉 + 中近景 3D 立体起伏翠微丘陵 ----
+    // ---- 4. 360° 全闭合无尽地平线远景层峦群山环 + 连续视差滚动的双层 3D 立体群山 ----
     const mtnTex = mountainsTexture(textureScale)
     this.disposables.push(mtnTex)
-    this.mountainMat = new MeshBasicMaterial({ map: mtnTex, transparent: true, depthWrite: false })
+    this.mountainMat = new MeshBasicMaterial({
+      map: mtnTex,
+      side: BackSide,
+      transparent: true,
+      depthWrite: false,
+    })
     this.disposables.push(this.mountainMat)
-    const mtnGeo = mergeBufferGeometries([
-      new PlaneGeometry(920, 54).rotateY(Math.PI / 2).translate(-168, 19, 0),
-      new PlaneGeometry(920, 54).rotateY(-Math.PI / 2).translate(168, 19, 0),
-    ])
-    this.mountainMesh = new Mesh(mtnGeo, this.mountainMat)
+    this.mountainMesh = new Mesh(new CylinderGeometry(435, 435, 132, 64, 1, true), this.mountainMat)
+    this.mountainMesh.position.y = 40
+    this.mountainMesh.renderOrder = -1
     this.group.add(this.mountainMesh)
 
-    // 3D 立体波浪起伏近山丘陵网格（顶点高度按双频谐波隆起，丘陵/水乡地貌平滑升降）
+    // 3D 立体连绵近中景群山网格（3 × 340m = 1020m 无缝周期滚动，彻底告别静态短截假山！）
     this.hillsMat = new MeshStandardMaterial({
-      color: 0x4d7347,
-      roughness: 0.92,
-      metalness: 0,
+      roughness: 0.9,
+      metalness: 0.02,
       vertexColors: true,
     })
     this.disposables.push(this.hillsMat)
     this.hillsMesh = new Mesh(this.buildRollingHillsGeometry(), this.hillsMat)
+    this.hillsMesh.frustumCulled = false
     this.group.add(this.hillsMesh)
 
-    // 夜间远中景万家灯火层（中低高档均可享受夜景城市光芒）
+    // 夜间 360° 远中景万家灯火环（中低高档均可享受夜景城市光芒）
     const townTex = townLightsTexture(textureScale)
     this.disposables.push(townTex)
     this.townMat = new MeshBasicMaterial({
       map: townTex,
+      side: BackSide,
       transparent: true,
       opacity: 0,
       blending: AdditiveBlending,
       depthWrite: false,
     })
     this.disposables.push(this.townMat)
-    const townGeo = mergeBufferGeometries([
-      new PlaneGeometry(740, 24).rotateY(Math.PI / 2).translate(-108, 6.5, 0),
-      new PlaneGeometry(740, 24).rotateY(-Math.PI / 2).translate(108, 6.5, 0),
-    ])
-    this.townMesh = new Mesh(townGeo, this.townMat)
+    this.townMesh = new Mesh(new CylinderGeometry(350, 350, 40, 44, 1, true), this.townMat)
+    this.townMesh.position.y = 9.5
     this.group.add(this.townMesh)
 
-    // ---- 5. 完整接触网 H 型钢柱 + 三角斜撑腕臂 + 绝缘子 + 铁路公里标牌 + 贯通承力索/接触线 ----
+    // ---- 5. 完整接触网 H 型钢柱 + 三角斜撑腕臂 + 绝缘子 + 铁路公里标牌 ----
     const mastGeo = mergeBufferGeometries([
       new BoxGeometry(0.18, 7.6, 0.22).translate(0, 3.0, 0), // H 型主立柱
       new BoxGeometry(2.85, 0.08, 0.08).translate(-1.42, 5.15, 0), // 平腕臂
@@ -659,18 +690,6 @@ export class WindowWorld {
     this.poleMesh = new InstancedMesh(mastGeo, poleMat, POLE_PER_SIDE * 2)
     this.poleMesh.frustumCulled = false
     this.group.add(this.poleMesh)
-
-    // 车窗斜上方贯通接触网承力索与接触线（双线共 4 根细导线）
-    const wireMat = new MeshBasicMaterial({ color: 0x3b4048 })
-    this.disposables.push(wireMat)
-    const wireGeo = mergeBufferGeometries([
-      new BoxGeometry(0.018, 0.018, 460).translate(0.1, 4.42, 0),
-      new BoxGeometry(0.016, 0.016, 460).translate(0.1, 5.12, 0),
-      new BoxGeometry(0.018, 0.018, 460).translate(-4.15, 4.42, 0),
-      new BoxGeometry(0.016, 0.016, 460).translate(-4.15, 5.12, 0),
-    ])
-    this.wireMesh = new Mesh(wireGeo, wireMat)
-    this.group.add(this.wireMesh)
 
     // ---- 6. 高架双柱 T 型混凝土桥墩 ----
     const pierGeo = mergeBufferGeometries([
@@ -927,35 +946,78 @@ export class WindowWorld {
     this.setLayers(layers)
   }
 
-  /** 构建带山脊明暗顶点色的 3D 起伏近山丘陵（左右各一条 520m 连续丘陵带） */
+  /**
+   * 构建双层远近交错、带山脊光影与大气青黛透视色的 3D 连绵群山（3 × 340m = 1020m 严格周期无缝网格）：
+   * - 第一重（近中景翠微麓山 x = ±76..158m）：起伏苍翠林山，丰富近窗层次；
+   * - 第二重（中远景巍峨主峰群 x = ±148..318m）：尖峰山脊包络最高隆起 ~52m，山腰融入青蓝云雾与 360° 远山环浑然一体；
+   * - 全程随列车速度按 0.46x 视差向后连续滚动并按 340m 周期无感绕回，彻底消除“短短一截静态假山”！
+   */
   private buildRollingHillsGeometry(): ReturnType<typeof mergeBufferGeometries> {
-    const parts = []
+    const parts: BufferGeometry[] = []
+    const totalLen = HILL_PERIOD * 3 // 1020m（覆盖前后各 >450m 视野）
+    const halfLen = totalLen / 2
+
     for (const side of [-1, 1] as const) {
-      const g = new PlaneGeometry(62, 520, 12, 48)
-      g.rotateX(-Math.PI / 2)
-      const pos = g.attributes.position as BufferAttribute
-      const col = new Float32Array(pos.count * 3)
-      for (let i = 0; i < pos.count; i++) {
-        const lx = pos.getX(i) // -31..+31
-        const lz = pos.getZ(i) // -260..+260
-        const edgeFade = Math.sin(((lx + 31) / 62) * Math.PI) // 两端贴地闭合为 0
-        const zAng = ((lz + 260) / 520) * Math.PI * 2
-        const ridge =
-          (Math.sin(zAng * 3 + side) * 0.5 +
-            Math.cos(zAng * 7 - side * 0.6) * 0.32 +
-            0.85) *
-          edgeFade *
-          14.5
-        pos.setY(i, ridge - 5.5)
-        pos.setX(i, lx + side * 56)
-        const shade = 0.58 + Math.min(0.55, ridge / 24)
-        col[i * 3] = shade * 0.88
-        col[i * 3 + 1] = shade * 1.05
-        col[i * 3 + 2] = shade * 0.82
+      // 第一重：近中景翠微丘陵带（宽 84m，中心 x = ±116m）
+      const near = new PlaneGeometry(84, totalLen, 8, 48)
+      near.rotateX(-Math.PI / 2)
+      const nPos = near.attributes.position as BufferAttribute
+      const nCol = new Float32Array(nPos.count * 3)
+      for (let i = 0; i < nPos.count; i++) {
+        const lx = nPos.getX(i) // -42..+42
+        const lz = nPos.getZ(i) // -510..+510
+        const uX = (lx + 42) / 84
+        const xProfile = Math.sin(uX * Math.PI)
+        // 两端极远处（|lz| > 410m）平缓融入大地，消除远端硬边
+        const endTaper = Math.abs(lz) > 410 ? Math.max(0, 1 - (Math.abs(lz) - 410) / 100) : 1
+        const zAng = (lz / HILL_PERIOD) * Math.PI * 2
+        const r1 = 1 - Math.abs(Math.sin(zAng * 2 + side * 0.7))
+        const r2 = 1 - Math.abs(Math.sin(zAng * 5 - side * 1.1))
+        const wave = 0.5 + 0.5 * Math.cos(zAng * 9 + side * 0.4)
+        const h = (r1 * 0.52 + r2 * 0.31 + wave * 0.17) * xProfile * endTaper * 24.0
+        nPos.setY(i, h - 5.8)
+        nPos.setX(i, lx + side * 116)
+
+        // 迎光坡面明暗 + 山谷深翠 AO
+        const slopeLight = 0.5 + 0.22 * Math.cos(zAng * 2 + side * 0.7)
+        const alt = Math.min(1, h / 22)
+        nCol[i * 3] = 0.24 + alt * 0.22 + slopeLight * 0.08
+        nCol[i * 3 + 1] = 0.36 + alt * 0.28 + slopeLight * 0.1
+        nCol[i * 3 + 2] = 0.24 + alt * 0.22 + slopeLight * 0.06
       }
-      g.setAttribute('color', new BufferAttribute(col, 3))
-      g.computeVertexNormals()
-      parts.push(g)
+      near.setAttribute('color', new BufferAttribute(nCol, 3))
+      near.computeVertexNormals()
+      parts.push(near)
+
+      // 第二重：中远景巍峨青黛主山脉（宽 170m，中心 x = ±232m，最高峰 ~52m）
+      const far = new PlaneGeometry(170, totalLen, 10, 52)
+      far.rotateX(-Math.PI / 2)
+      const fPos = far.attributes.position as BufferAttribute
+      const fCol = new Float32Array(fPos.count * 3)
+      for (let i = 0; i < fPos.count; i++) {
+        const lx = fPos.getX(i) // -85..+85
+        const lz = fPos.getZ(i)
+        const uX = (lx + 85) / 170
+        const xProfile = Math.pow(Math.sin(uX * Math.PI), 0.82)
+        const endTaper = Math.abs(lz) > 400 ? Math.max(0, 1 - (Math.abs(lz) - 400) / (halfLen - 400)) : 1
+        const zAng = (lz / HILL_PERIOD) * Math.PI * 2
+        const p1 = 1 - Math.abs(Math.sin(zAng * 1 + side * 1.4 + 0.6))
+        const p2 = 1 - Math.abs(Math.sin(zAng * 3 - side * 0.9))
+        const p3 = 1 - Math.abs(Math.cos(zAng * 7 + side * 0.5))
+        const h = (p1 * 0.54 + p2 * 0.3 + p3 * 0.16) * xProfile * endTaper * 54.0
+        fPos.setY(i, h - 6.0)
+        fPos.setX(i, lx + side * 232)
+
+        // 大气青蓝透视着色：山脚苍绿 → 山腰青黛 → 峰顶云雾淡蓝灰
+        const alt = Math.min(1, h / 46)
+        const ridgeSun = 0.45 + 0.25 * Math.sin(zAng * 3 - side * 0.9)
+        fCol[i * 3] = 0.25 + alt * 0.28 + ridgeSun * 0.08
+        fCol[i * 3 + 1] = 0.35 + alt * 0.31 + ridgeSun * 0.09
+        fCol[i * 3 + 2] = 0.34 + alt * 0.38 + ridgeSun * 0.1
+      }
+      far.setAttribute('color', new BufferAttribute(fCol, 3))
+      far.computeVertexNormals()
+      parts.push(far)
     }
     return mergeBufferGeometries(parts)
   }
@@ -1355,7 +1417,9 @@ export class WindowWorld {
     const fadeRate = 0.45
     this.wWater = approach(this.wWater, b === 'waterTown' ? 0.36 : b === 'riverBridge' ? 0.96 : 0, fadeRate, dt)
     this.wBridge = approach(this.wBridge, b === 'riverBridge' ? 1 : 0, fadeRate * 1.3, dt)
-    this.wHills = approach(this.wHills, b === 'hillsTunnel' ? 1 : b === 'waterTown' ? 0.28 : 0.06, fadeRate, dt)
+    const targetHills =
+      b === 'hillsTunnel' ? 1.0 : b === 'waterTown' ? 0.54 : b === 'windPlains' ? 0.28 : b === 'riverBridge' ? 0.22 : 0.18
+    this.wHills = approach(this.wHills, targetHills, fadeRate, dt)
     this.wWind = approach(this.wWind, b === 'windPlains' ? 1 : 0, fadeRate, dt)
     this.wCity = approach(this.wCity, b === 'metroCity' || this.stationGroup.visible ? 1 : 0, fadeRate, dt)
 
@@ -1443,9 +1507,9 @@ export class WindowWorld {
     this.terrainMat.color.setRGB(ar, ag, ab)
     this.trackMat.color.setRGB(ar, ag, ab)
     this.mountainMat.color.setRGB(
-      Math.min(1.2, ar * 0.92 + ch.skyHorizon[0] * 0.22 * (1 - T.amount)),
-      Math.min(1.2, ag * 0.92 + ch.skyHorizon[1] * 0.22 * (1 - T.amount)),
-      Math.min(1.2, ab * 0.96 + ch.skyHorizon[2] * 0.22 * (1 - T.amount)),
+      Math.min(1.2, ar * 0.92 + ch.skyHorizon[0] * 0.24 * (1 - T.amount)),
+      Math.min(1.2, ag * 0.92 + ch.skyHorizon[1] * 0.24 * (1 - T.amount)),
+      Math.min(1.2, ab * 0.96 + ch.skyHorizon[2] * 0.24 * (1 - T.amount)),
     )
 
     // 江河水面 + 日落/夜晚波光反射带
@@ -1473,11 +1537,12 @@ export class WindowWorld {
       this.waterShimmerMesh.position.z = Math.sin(ch.sunAzimuth) * 42
     }
 
-    // 立体丘陵随地貌权重平滑升降（避免生硬闪现）
+    // 立体双层群山随地貌权重平滑升降，并按 340m 周期连续向后视差滚动（无接缝、无尽延伸）
     if (this.layers >= 2) {
       this.hillsMesh.visible = this.wHills > 0.03 && T.amount < 0.95
-      this.hillsMesh.scale.y = Math.max(0.05, this.wHills)
-      this.hillsMesh.position.y = -4.2 * (1 - this.wHills)
+      this.hillsMesh.scale.y = Math.max(0.08, this.wHills)
+      this.hillsMesh.position.y = -3.8 * (1 - this.wHills)
+      this.hillsMesh.position.z = wrap(-this.scroll * 0.46, HILL_PERIOD) - HILL_PERIOD * 0.5
     }
 
     // 夜晚万家灯火（现代都市地貌时密度与亮度增强）
@@ -1486,17 +1551,16 @@ export class WindowWorld {
     this.townMesh.visible = this.townMat.opacity > 0.015
 
     this.poleMesh.visible = T.amount < 0.92
-    this.wireMesh.visible = T.amount < 0.92 && bright > 0.12
 
     // ---- 6. 多层视差纹理滚动 ----
-    if (this.trackMat.map) this.trackMat.map.offset.y = (this.scroll / 460) * 18
-    if (this.terrainMat.map) this.terrainMat.map.offset.y = (this.scroll / 560) * 2
+    if (this.trackMat.map) this.trackMat.map.offset.y = (this.scroll / 560) * 18
+    if (this.terrainMat.map) this.terrainMat.map.offset.y = (this.scroll / 960) * 2
     if (this.waterMat.map) {
-      this.waterMat.map.offset.y = (this.scroll / 560) * 3
+      this.waterMat.map.offset.y = (this.scroll / 960) * 3
       this.waterMat.map.offset.x = (performance.now() * 0.00004) % 1
     }
-    if (this.mountainMat.map) this.mountainMat.map.offset.x = -(this.scroll / 920) * 2 * 0.14
-    if (this.townMat.map) this.townMat.map.offset.x = -(this.scroll / 740) * 2 * 0.35
+    if (this.mountainMat.map) this.mountainMat.map.offset.x = (this.scroll * 0.000085) % 1
+    if (this.townMat.map) this.townMat.map.offset.x = (this.scroll * 0.00022) % 1
     if (this.tunnelMat.map) this.tunnelMat.map.offset.x = -(this.scroll / 210) * 9
 
     // ---- 7. 接触网电杆 & 高架桥墩循环滚动 ----
@@ -1709,7 +1773,7 @@ export class WindowWorld {
       this.pylonTowerMesh.instanceMatrix.needsUpdate = true
     }
 
-    const showOverpass = T.amount < 0.9 && !this.stationGroup.visible && this.wBridge < 0.5
+    const showOverpass = T.amount < 0.9 && !this.stationGroup.visible && this.wBridge < 0.5 && this.wHills < 0.65
     this.overpassMesh.visible = showOverpass
     const nightTrafficOp = showOverpass ? ch.townLights * 0.88 * (1 - T.amount) : 0
     this.overpassLightsMesh.visible = nightTrafficOp > 0.04
@@ -1717,7 +1781,7 @@ export class WindowWorld {
       this.quatTmp.identity()
       const ovSpan = 420
       for (let k = 0; k < 2; k++) {
-        const z = wrap(k * 210 + 130 - this.scroll, ovSpan) - ovSpan / 2
+        const z = wrap(k * 210 + 65 - this.scroll, ovSpan) - ovSpan / 2
         this.mTmp.compose(this.posTmp.set(0, 0, z), this.quatTmp, this.scaleOne)
         this.overpassMesh.setMatrixAt(k, this.mTmp)
         if (this.overpassLightsMesh.visible) {
