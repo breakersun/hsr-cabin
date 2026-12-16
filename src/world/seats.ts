@@ -164,6 +164,7 @@ export class SeatRows {
     this.trayMesh = new InstancedMesh(trayGeo, mats.tray, n)
     this.armsMesh = new InstancedMesh(armGeo, mats.armrest, armCount)
 
+    this.pedalMesh.frustumCulled = false
     this.group.add(benchShadows, this.pedalMesh)
     for (const m of [
       legs,
@@ -176,6 +177,7 @@ export class SeatRows {
     ]) {
       m.castShadow = shadows
       m.receiveShadow = shadows
+      m.frustumCulled = false
       m.instanceMatrix.setUsage(DynamicDrawUsage)
       this.group.add(m)
     }

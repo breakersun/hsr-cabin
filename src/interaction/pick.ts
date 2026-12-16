@@ -15,9 +15,19 @@ export interface PickHandler {
   setHighlight?(instanceId: number | undefined, on: boolean): void
 }
 
-const MAX_DIST = 3.2
+const MAX_DIST = 3.6
 /** 移动端拾取热区下限：两轴各 ≥48 CSS 像素（触控可用性）。 */
 const TAP_MIN_PX = 48
+
+/** 检查节点及其全部祖先均处于 visible=true（防止被分块裁剪隐藏的车厢或关门态卫生间内部拦截射线）。 */
+export function isAncestryVisible(obj: Object3D): boolean {
+  let cur: Object3D | null = obj
+  while (cur) {
+    if (!cur.visible) return false
+    cur = cur.parent
+  }
+  return true
+}
 
 /** 把 48px 热区换算为 NDC 扩样半径（纯函数，vitest 覆盖）。
  *  NDC 每轴满跨度 2 对应画布对应轴的 CSS 尺寸，故 48px → 48*2/len。
@@ -66,6 +76,7 @@ export class Picker {
     const hits = this.raycaster.intersectObjects(this.meshes, false)
     for (const h of hits) {
       if (h.distance > MAX_DIST) break
+      if (!isAncestryVisible(h.object)) continue
       const handler = this.handlers.get(h.object)
       if (!handler) continue
       return { mesh: h.object, instanceId: h.instanceId }

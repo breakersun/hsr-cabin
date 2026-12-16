@@ -8,6 +8,7 @@
  */
 
 import type { TimePreset } from '../interaction/dayNight'
+import { BUSINESS_AISLE_X } from '../world/consist'
 import { ROUTE_STATIONS, WEATHER_LABELS, type BiomeId, type WeatherMode } from '../world/windowWorld'
 
 export interface JumpPoint {
@@ -65,8 +66,8 @@ const el = (tag: string, cls: string, text?: string): HTMLElement => {
 /** 6 大全列快捷跳转点（PRD §3.1/§4.1：司机室 / 商务座 / 二等座 / 餐车 / 卫生间 / 电茶炉） */
 export const JUMP_POINTS: JumpPoint[] = [
   { id: 'cab', name: '司机室', x: 0, z: 36.1, yaw: Math.PI },
-  { id: 'business', name: '商务座', x: -0.28, z: 16.4, yaw: Math.PI },
-  { id: 'economy', name: '二等座', x: 0.12, z: 7.5, yaw: 0 },
+  { id: 'business', name: '商务座', x: BUSINESS_AISLE_X, z: 17.3, yaw: Math.PI },
+  { id: 'economy', name: '二等座', x: 0.14, z: 7.5, yaw: 0 },
   { id: 'cafe', name: '餐车吧台', x: 0.18, z: -16.8, yaw: 0 },
   { id: 'lavatory', name: '卫生间', x: 0.16, z: -7.52, yaw: Math.PI / 2 },
   { id: 'boiler', name: '电茶炉', x: -0.45, z: -4.32, yaw: Math.PI / 2 },
@@ -153,7 +154,7 @@ export class Hud {
 
     // 1) 全列编组跳转与快速入座
     const jumpRow = buildSection('全列编组与入座')
-    const sitBtn = el('button', 'hud-btn primary', '靠窗入座(6F)')
+    const sitBtn = el('button', 'hud-btn primary', '靠窗入座')
     sitBtn.addEventListener('click', () => {
       this.cb.onSitWindow()
       this.toggleMenu(false)
@@ -246,6 +247,7 @@ export class Hud {
     const bottom = el('div', 'hud', '')
     bottom.id = 'bottom'
     this.standBtn = el('button', 'hud-btn stand-pill hidden', '起身返回过道')
+    this.standBtn.addEventListener('pointerdown', (e) => e.stopPropagation())
     this.standBtn.addEventListener('click', () => this.cb.onStandUp())
     this.targetLabel = el('div', '', '')
     this.targetLabel.id = 'target-label'

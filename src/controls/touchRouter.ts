@@ -82,4 +82,11 @@ export class TouchRouter {
   get lookPointer(): number | null {
     return this.lookId
   }
+
+  /** 页面失焦/切后台时强制清空全部槽位，杜绝幽灵触点永久锁死摇杆或视角。 */
+  reset(): void {
+    this.roles.clear()
+    this.moveId = null
+    this.lookId = null
+  }
 }

@@ -126,18 +126,25 @@ body {
   font-weight: 600;
 }
 
-/* 顶部左：车型速度徽标（装饰性） */
+/* 顶部左：车型速度徽标（装饰性，限制最大宽度以避让右上静音+菜单按钮） */
 #badge {
   top: calc(env(safe-area-inset-top, 0px) + 10px);
   left: calc(env(safe-area-inset-left, 0px) + 10px);
+  max-width: calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 172px);
   display: flex;
   flex-direction: column;
   gap: 3px;
   pointer-events: none;
 }
+#badge .line1,
+#badge .line2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 #badge .line1 {
   font-size: 12px;
-  letter-spacing: 1px;
+  letter-spacing: 0.5px;
   color: #c9a15a;
   font-weight: 600;
 }
@@ -264,16 +271,19 @@ body {
 }
 .stand-pill {
   pointer-events: auto;
+  position: relative;
+  z-index: 32;
   border-color: #c9a15a;
-  background: rgba(22, 28, 36, 0.88);
+  background: rgba(22, 28, 36, 0.92);
   color: #f5ebd6;
   font-weight: 600;
   padding: 0 18px;
   border-radius: 24px;
+  white-space: nowrap;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
 }
 .stand-pill.hidden {
-  display: none;
+  display: none !important;
 }
 #target-label {
   max-width: 86vw;
@@ -285,6 +295,7 @@ body {
   font-weight: 600;
   opacity: 0;
   transition: opacity 0.2s ease;
+  text-align: center;
 }
 #target-label.show {
   opacity: 1;
@@ -304,6 +315,40 @@ body {
   margin-left: 8px;
   cursor: pointer;
   padding: 0 4px;
+}
+
+/* 移动端竖屏/窄屏专属避让：彻底隔离 #joy（左下 26..134px）、#corner（右下 10..58px）与 .stand-pill / #bottom */
+@media (max-width: 640px) {
+  #bottom {
+    left: calc(var(--safe-left) + 140px);
+    right: calc(var(--safe-right) + 64px);
+    padding: 0;
+  }
+  .stand-pill {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(var(--safe-bottom) + 148px);
+    display: block;
+    height: 48px;
+    line-height: 46px;
+    max-width: calc(100vw - var(--safe-left) - var(--safe-right) - 136px);
+    font-size: 13px;
+    padding: 0 14px;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #target-label {
+    max-width: 100%;
+    font-size: 12px;
+    padding: 5px 10px;
+  }
+  #hint {
+    font-size: 11px;
+    line-height: 1.35;
+    padding: 5px 8px;
+  }
 }
 
 /* toast */

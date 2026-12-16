@@ -58,6 +58,8 @@ export function classifyUnlock(
 }
 
 const DRAG_THRESHOLD_PX = 5
+/** 触摸后移动端浏览器合成 mousedown/mouseup/click 的抑制窗口（ms），杜绝单击入座/起身连发两次而无法起身 */
+const TOUCH_MOUSE_GUARD_MS = 800
 
 export class DesktopControls {
   active = false
@@ -66,6 +68,7 @@ export class DesktopControls {
   private keys = new Set<string>()
   private locked = false
   private lastEscapeAt = 0
+  private lastTouchAt = -Infinity
   private dragging = false
   private dragMoved = false
   private suppressNextClick = false
@@ -86,6 +89,8 @@ export class DesktopControls {
   ) {
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('pointerdown', this.onPointerTouch)
+    window.addEventListener('pointerup', this.onPointerTouch)
     window.addEventListener('mouseup', this.onMouseUp)
     canvas.addEventListener('mousedown', this.onMouseDown)
     canvas.addEventListener('click', this.onClick)
@@ -96,6 +101,18 @@ export class DesktopControls {
 
   get pointerLocked(): boolean {
     return this.locked
+  }
+
+  private onPointerTouch = (e: PointerEvent): void => {
+    if (e.pointerType && e.pointerType !== 'mouse') {
+      this.lastTouchAt = performance.now()
+      this.dragging = false
+      this.dragMoved = false
+    }
+  }
+
+  private isRecentTouch(): boolean {
+    return performance.now() - this.lastTouchAt < TOUCH_MOUSE_GUARD_MS
   }
 
   private markBlocked = (): void => {
@@ -130,6 +147,7 @@ export class DesktopControls {
   }
 
   private onMouseDown = (e: MouseEvent): void => {
+    if (this.isRecentTouch()) return
     if (e.button !== 0 || this.locked) return
     this.active = true
     this.dragging = true
@@ -141,6 +159,7 @@ export class DesktopControls {
   }
 
   private onMouseUp = (): void => {
+    if (this.isRecentTouch()) return
     if (this.dragging && this.dragMoved) {
       this.suppressNextClick = true
     }
@@ -149,6 +168,7 @@ export class DesktopControls {
   }
 
   private onClick = (e: MouseEvent): void => {
+    if (this.isRecentTouch()) return
     this.active = true
     if (this.suppressNextClick) {
       this.suppressNextClick = false
@@ -194,6 +214,7 @@ export class DesktopControls {
   }
 
   private onMouseMove = (e: MouseEvent): void => {
+    if (this.isRecentTouch()) return
     if (this.locked) {
       this.cb.onActivity()
       this.cb.onLook(e.movementX, e.movementY)
@@ -242,6 +263,8 @@ export class DesktopControls {
   dispose(): void {
     window.removeEventListener?.('keydown', this.onKeyDown)
     window.removeEventListener?.('keyup', this.onKeyUp)
+    window.removeEventListener?.('pointerdown', this.onPointerTouch)
+    window.removeEventListener?.('pointerup', this.onPointerTouch)
     window.removeEventListener?.('mouseup', this.onMouseUp)
     this.canvas.removeEventListener?.('mousedown', this.onMouseDown)
     this.canvas.removeEventListener?.('click', this.onClick)

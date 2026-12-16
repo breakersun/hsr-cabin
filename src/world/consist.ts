@@ -255,10 +255,14 @@ function buildCarShell(
   return { group, colliders }
 }
 
+/** 04 车商务座 1+2 布局安全过道中心 X（介于左单人舱 -0.90 与右双人舱 +0.36 之间，净宽 1.26m，兼容 x=0 风挡直行） */
+export const BUSINESS_AISLE_X = -0.27
+
 /** ===================== 04 车：商务座车（1+2 宽体真皮三档全平座椅）===================== */
 export class BusinessCar {
   readonly chunk: CarChunk
   readonly seats: BusinessSeatRef[] = []
+  private podShellMesh: InstancedMesh
   private cushionMesh: InstancedMesh
   private backMesh: InstancedMesh
   private legRestMesh: InstancedMesh
@@ -320,32 +324,36 @@ export class BusinessCar {
 
     // 1+2 布局 × 5 排 = 15 座宽体太空舱商务座（全 InstancedMesh）
     const rowZs = [15.4, 19.2, 23.0, 26.8, 30.6]
-    const seatXs = [-1.14, 0.56, 1.26]
+    const seatXs = [-1.23, 0.68, 1.3]
     const seatLetters = ['A', 'C', 'F']
     const count = rowZs.length * seatXs.length
 
     // 香槟金半包围太空舱外壳 + 独立鹅颈阅读灯 + 小食托盘台
     const shellGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.68, 0.92, 0.14, 0.04).translate(0, 0.52, -0.46), // 弧形后壳
-      roundedBoxGeometry(0.08, 0.64, 0.88, 0.03).translate(-0.32, 0.42, -0.04), // 左扶手隔板
-      roundedBoxGeometry(0.08, 0.64, 0.88, 0.03).translate(0.32, 0.42, -0.04), // 右扶手隔板
-      roundedBoxGeometry(0.36, 0.03, 0.24, 0.01).translate(0.18, 0.71, 0.36), // 独立侧挂小食托盘
-      cylSpecToGeo({ rt: 0.015, rb: 0.015, h: 0.34, x: -0.26, y: 0.92, z: -0.34, segs: 8 }), // 鹅颈阅读灯杆
+      roundedBoxGeometry(0.6, 0.92, 0.14, 0.04).translate(0, 0.52, -0.46), // 弧形后壳
+      roundedBoxGeometry(0.07, 0.64, 0.86, 0.028).translate(-0.285, 0.42, -0.04), // 左扶手隔板
+      roundedBoxGeometry(0.07, 0.64, 0.86, 0.028).translate(0.285, 0.42, -0.04), // 右扶手隔板
+      roundedBoxGeometry(0.32, 0.03, 0.23, 0.01).translate(0.15, 0.71, 0.35), // 独立侧挂小食托盘
+      cylSpecToGeo({ rt: 0.015, rb: 0.015, h: 0.34, x: -0.23, y: 0.92, z: -0.34, segs: 8 }), // 鹅颈阅读灯杆
     ])
-    const podShellMesh = new InstancedMesh(shellGeo, champagneMat, count)
+    this.podShellMesh = new InstancedMesh(shellGeo, champagneMat, count)
 
-    const cushionGeo = roundedBoxGeometry(0.56, 0.14, 0.58, 0.04)
+    const cushionGeo = roundedBoxGeometry(0.5, 0.14, 0.56, 0.04)
     const backGeo = mergeBufferGeometries([
-      roundedBoxGeometry(0.54, 0.78, 0.12, 0.04).translate(0, 0.39, 0),
-      roundedBoxGeometry(0.38, 0.16, 0.14, 0.035).translate(0, 0.74, 0.03), // 宽体真皮头枕
+      roundedBoxGeometry(0.48, 0.78, 0.12, 0.04).translate(0, 0.39, 0),
+      roundedBoxGeometry(0.36, 0.16, 0.14, 0.035).translate(0, 0.74, 0.03), // 宽体真皮头枕
     ])
-    const legRestGeo = roundedBoxGeometry(0.52, 0.09, 0.42, 0.03).translate(0, -0.18, 0.16)
+    const legRestGeo = roundedBoxGeometry(0.46, 0.09, 0.42, 0.03).translate(0, -0.18, 0.16)
 
     this.cushionMesh = new InstancedMesh(cushionGeo, leatherMat, count)
     this.backMesh = new InstancedMesh(backGeo, leatherMat, count)
     this.legRestMesh = new InstancedMesh(legRestGeo, leatherMat, count)
     for (const m of [this.cushionMesh, this.backMesh, this.legRestMesh]) {
       m.instanceMatrix.setUsage(DynamicDrawUsage)
+    }
+    // 车厢显隐由 computeVisibleCarIndices 统一裁剪，关闭子 InstancedMesh 默认包围球裁剪以杜绝变形/平躺后射线漏检
+    for (const m of [this.podShellMesh, this.cushionMesh, this.backMesh, this.legRestMesh]) {
+      m.frustumCulled = false
     }
 
     let idx = 0
@@ -355,7 +363,7 @@ export class BusinessCar {
         const x = seatXs[c]!
         this.quat.identity()
         this.mTmp.compose(this.pos.set(x, 0, z), this.quat, this.scaleOne)
-        podShellMesh.setMatrixAt(idx, this.mTmp)
+        this.podShellMesh.setMatrixAt(idx, this.mTmp)
 
         const machine = new BusinessSeatMachine()
         if (r === 2 && c === 0) {
@@ -376,14 +384,14 @@ export class BusinessCar {
         this.dirty.add(idx)
         idx++
       }
-      // 1+2 碰撞：中央过道 x ∈ [-0.74, +0.16] 净宽 0.90m 畅通
+      // 1+2 碰撞：中央过道 x ∈ [-0.90, +0.36] 净宽 1.26m 畅通（同时兼容 x=0 风挡门洞直行与 BUSINESS_AISLE_X=-0.27 起身落点）
       shell.colliders.push(
-        makeAabb(-1.14, 0.55, z, 0.38, 0.55, 0.54),
-        makeAabb(0.91, 0.55, z, 0.72, 0.55, 0.54),
+        makeAabb(-1.23, 0.55, z, 0.33, 0.55, 0.46),
+        makeAabb(0.99, 0.55, z, 0.63, 0.55, 0.46),
       )
     }
-    podShellMesh.instanceMatrix.needsUpdate = true
-    for (const m of [this.cushionMesh, this.backMesh]) {
+    this.podShellMesh.instanceMatrix.needsUpdate = true
+    for (const m of [this.podShellMesh, this.cushionMesh, this.backMesh, this.legRestMesh]) {
       for (let i = 0; i < count; i++) m.setColorAt(i, this.normalColor)
       if (m.instanceColor) m.instanceColor.needsUpdate = true
     }
@@ -396,7 +404,7 @@ export class BusinessCar {
       new Mesh(mergeBufferGeometries(metalGeos), mats.metal),
       new Mesh(mergeBufferGeometries(woodGeos), mats.wood),
       glassMesh,
-      podShellMesh,
+      this.podShellMesh,
       this.cushionMesh,
       this.backMesh,
       this.legRestMesh,
@@ -414,12 +422,29 @@ export class BusinessCar {
     this.update(0)
   }
 
-  get pickMeshes(): { cushion: InstancedMesh; back: InstancedMesh } {
-    return { cushion: this.cushionMesh, back: this.backMesh }
+  get pickMeshes(): {
+    cushion: InstancedMesh
+    back: InstancedMesh
+    legRest: InstancedMesh
+    pod: InstancedMesh
+  } {
+    return {
+      cushion: this.cushionMesh,
+      back: this.backMesh,
+      legRest: this.legRestMesh,
+      pod: this.podShellMesh,
+    }
   }
 
-  setHighlight(index: number, part: 'cushion' | 'back', on: boolean): void {
-    const m = part === 'cushion' ? this.cushionMesh : this.backMesh
+  setHighlight(index: number, part: 'cushion' | 'back' | 'legRest' | 'pod', on: boolean): void {
+    const m =
+      part === 'cushion'
+        ? this.cushionMesh
+        : part === 'legRest'
+          ? this.legRestMesh
+          : part === 'pod'
+            ? this.podShellMesh
+            : this.backMesh
     m.setColorAt(index, on ? this.highlightColor : this.normalColor)
     if (m.instanceColor) m.instanceColor.needsUpdate = true
   }

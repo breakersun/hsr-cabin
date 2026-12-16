@@ -31,6 +31,7 @@ export class TouchControls {
   private lookLast = { x: 0, y: 0 }
   private tapStart = { x: 0, y: 0, t: 0, id: -1 }
   private lastTapTime = 0
+  private lastHandledEvent: Event | null = null
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -42,6 +43,17 @@ export class TouchControls {
     canvas.addEventListener('pointermove', this.onMove)
     canvas.addEventListener('pointerup', this.onUp)
     canvas.addEventListener('pointercancel', this.onUp)
+    // 当 setPointerCapture 被浏览器拒绝或释放时，手指滑到 HUD 按钮（如 .stand-pill / #corner）上抬起不会命中 canvas；
+    // 在 window 层兜底监听 move/up/cancel + 失焦复位，彻底杜绝 TouchRouter 槽位泄漏导致摇杆失效。
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pointermove', this.onMove)
+      window.addEventListener('pointerup', this.onUp)
+      window.addEventListener('pointercancel', this.onUp)
+      window.addEventListener('blur', this.resetAll)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.onVisChange)
+    }
   }
 
   /** 当下画布几何（尺寸 + 安全区 insets）。 */
@@ -55,6 +67,33 @@ export class TouchControls {
       safeRight: px('--safe-right'),
       safeBottom: px('--safe-bottom'),
       safeLeft: px('--safe-left'),
+    }
+  }
+
+  private resetJoyDom(): void {
+    this.knobEl.style.transform = 'translate(-50%, -50%)'
+    // 回静止位：清掉动态摇杆的内联定位，CSS 布局（含 safe-area）接管——
+    // 静止位唯一权威源是 CSS，布局变化（URL bar 展开收起/旋转）自动跟随
+    this.joyEl.classList.remove('dynamic')
+    this.joyEl.style.left = ''
+    this.joyEl.style.top = ''
+    this.joyEl.style.bottom = ''
+    this.joyEl.style.opacity = ''
+  }
+
+  /** 强制释放全部触点槽并归零摇杆（窗口失焦/切后台自愈）。 */
+  resetAll = (): void => {
+    const hadMove = this.router.stickPointer !== null
+    this.router.reset()
+    if (hadMove) {
+      this.cb.onMove(0, 0)
+      this.resetJoyDom()
+    }
+  }
+
+  private onVisChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') {
+      this.resetAll()
     }
   }
 
@@ -83,7 +122,8 @@ export class TouchControls {
   }
 
   private onMove = (e: PointerEvent): void => {
-    if (e.pointerType === 'mouse') return
+    if (e.pointerType === 'mouse' || this.lastHandledEvent === e) return
+    this.lastHandledEvent = e
     if (this.router.roleOf(e.pointerId) === 'move') {
       let dx = e.clientX - this.stickOrigin.x
       let dy = e.clientY - this.stickOrigin.y
@@ -108,7 +148,7 @@ export class TouchControls {
       const dx = e.clientX - this.lookLast.x
       const dy = e.clientY - this.lookLast.y
       this.lookLast = { x: e.clientX, y: e.clientY }
-      this.cb.onLook(dx, dy)
+      if (dx !== 0 || dy !== 0) this.cb.onLook(dx, dy)
     }
   }
 
@@ -123,18 +163,12 @@ export class TouchControls {
   }
 
   private onUp = (e: PointerEvent): void => {
-    if (e.pointerType === 'mouse') return
+    if (e.pointerType === 'mouse' || this.lastHandledEvent === e) return
+    this.lastHandledEvent = e
     const role = this.router.release(e.pointerId)
     if (role === 'move') {
       this.cb.onMove(0, 0)
-      this.knobEl.style.transform = 'translate(-50%, -50%)'
-      // 回静止位：清掉动态摇杆的内联定位，CSS 布局（含 safe-area）接管——
-      // 静止位唯一权威源是 CSS，布局变化（URL bar 展开收起/旋转）自动跟随
-      this.joyEl.classList.remove('dynamic')
-      this.joyEl.style.left = ''
-      this.joyEl.style.top = ''
-      this.joyEl.style.bottom = ''
-      this.joyEl.style.opacity = ''
+      this.resetJoyDom()
     } else if (role === 'look') {
       const dt = performance.now() - this.tapStart.t
       const dist = Math.hypot(e.clientX - this.tapStart.x, e.clientY - this.tapStart.y)
@@ -151,5 +185,21 @@ export class TouchControls {
     this.joyEl.style.left = `${cx - half}px`
     this.joyEl.style.top = `${cy - half}px`
     this.joyEl.style.bottom = 'auto'
+  }
+
+  dispose(): void {
+    this.canvas.removeEventListener?.('pointerdown', this.onDown)
+    this.canvas.removeEventListener?.('pointermove', this.onMove)
+    this.canvas.removeEventListener?.('pointerup', this.onUp)
+    this.canvas.removeEventListener?.('pointercancel', this.onUp)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener?.('pointermove', this.onMove)
+      window.removeEventListener?.('pointerup', this.onUp)
+      window.removeEventListener?.('pointercancel', this.onUp)
+      window.removeEventListener?.('blur', this.resetAll)
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener?.('visibilitychange', this.onVisChange)
+    }
   }
 }

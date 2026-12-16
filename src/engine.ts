@@ -28,6 +28,12 @@ export interface EngineStats {
   cam?: string
 }
 
+/** 移动端竖屏（aspect < 1）适度放宽纵向 FOV（70° → 最高 84°），避免水平视野窄至 35° 造成入座/寻路局促。 */
+export function computePortraitAwareFov(aspect: number): number {
+  if (!Number.isFinite(aspect) || aspect >= 1) return 70
+  return Math.min(84, 70 + (1 - Math.max(0.35, aspect)) * 25)
+}
+
 const IDLE_AFTER_MS = 45000 // 漫游无操作 45s 后温和降频省电（避免驻足欣赏窗外风景 5s 就变卡顿）
 const IDLE_FRAME_MS = 66 // 闲置省电态维持 ~15fps 平滑滚动，切后台则 100% 停帧
 const HIDDEN_SKIP = true
@@ -72,7 +78,8 @@ export class Engine {
     })
     this.renderer.setPixelRatio(this.currentDpr)
     this.renderer.setSize(window.innerWidth, window.innerHeight, false)
-    this.camera = new PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 400)
+    const initAspect = window.innerWidth / Math.max(1, window.innerHeight)
+    this.camera = new PerspectiveCamera(computePortraitAwareFov(initAspect), initAspect, 0.05, 400)
     // 姿态约定：与 Player.applyToCamera 的欧拉一致（YXZ），并显式钉住 up，
     // 保证出生与运行全程「抬头=天花板、低头=地板」。
     this.camera.rotation.order = 'YXZ'
@@ -92,7 +99,9 @@ export class Engine {
       this.onContextEvent?.(false)
     })
     this.resizeHandler = () => {
-      this.camera.aspect = window.innerWidth / window.innerHeight
+      const aspect = window.innerWidth / Math.max(1, window.innerHeight)
+      this.camera.aspect = aspect
+      this.camera.fov = computePortraitAwareFov(aspect)
       this.camera.updateProjectionMatrix()
       this.renderer.setSize(window.innerWidth, window.innerHeight, false)
     }

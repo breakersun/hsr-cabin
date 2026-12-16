@@ -20,7 +20,15 @@ import { buildCabin, CAR } from './world/cabin'
 import { SeatRows, type SeatRef } from './world/seats'
 import { Interior } from './world/interior'
 import { DoorSystem } from './world/doors'
-import { BusinessCar, CafeCar, computeVisibleCarIndices, DriverCab, type CarChunk } from './world/consist'
+import {
+  BUSINESS_AISLE_X,
+  BusinessCar,
+  CafeCar,
+  computeVisibleCarIndices,
+  DriverCab,
+  type BusinessSeatRef,
+  type CarChunk,
+} from './world/consist'
 import { BIOME_LABELS, WEATHER_LABELS, WindowWorld } from './world/windowWorld'
 import { Hud, type JumpPoint } from './ui/hud'
 import { DebugPanel } from './ui/debugPanel'
@@ -208,6 +216,8 @@ export async function bootApp(): Promise<void> {
 
   const sound = new Soundscape()
 
+  let resumeTipEl: HTMLElement | null = null
+
   const sitAtSeat = (s: SeatRef): string => {
     const windowSide: -1 | 0 | 1 = s.col === 0 ? -1 : s.col === 4 ? 1 : 0
     player.sitInSeat({
@@ -216,10 +226,27 @@ export async function bootApp(): Promise<void> {
       x: s.x,
       z: s.z,
       windowSide,
+      aisleX: 0.14,
     })
+    resumeTipEl?.classList.remove('show')
     engine.scenicHold = true
     engine.noteActivity()
     return `已入座 ${s.label} · 可操控面前桌板、身旁窗帘与阅读灯`
+  }
+
+  const sitAtBusinessSeat = (s: BusinessSeatRef): string => {
+    player.sitInSeat({
+      index: 1000 + s.index,
+      label: s.label,
+      x: s.x,
+      z: s.z,
+      windowSide: s.windowSide,
+      aisleX: BUSINESS_AISLE_X,
+    })
+    resumeTipEl?.classList.remove('show')
+    engine.scenicHold = true
+    engine.noteActivity()
+    return `已入座 ${s.label} · 点击扶手舱壳或靠背可切换 坐姿⇄半躺⇄全平`
   }
 
   const hud = new Hud(touch, {
@@ -230,6 +257,21 @@ export async function bootApp(): Promise<void> {
       hud.toast(`已前往：${p.name}`)
     },
     onSitWindow: () => {
+      // 若玩家当前位于 04 车商务座或前方司机室（z >= 11.5），就近入座商务舱全景靠窗座，避免跨车厢拉回 05 车
+      if (player.z >= 11.5 && businessCar.seats.length > 0) {
+        let best = businessCar.seats[6] ?? businessCar.seats[0]!
+        let bestDist = Infinity
+        for (const s of businessCar.seats) {
+          if (s.windowSide === 0) continue
+          const d = Math.abs(s.z - player.z)
+          if (d < bestDist) {
+            bestDist = d
+            best = s
+          }
+        }
+        hud.toast(sitAtBusinessSeat(best))
+        return
+      }
       // 6 排 F 座（右侧黄金全景窗位，index = 5*5 + 4 = 29）
       const fav = seats.seats[29] ?? seats.seats[0]
       if (fav) hud.toast(sitAtSeat(fav))
@@ -442,48 +484,55 @@ export async function bootApp(): Promise<void> {
     },
   })
 
-  // 04 车商务座交互（坐垫入座 + 靠背三档全平调节）
+  // 04 车商务座交互（坐垫/腿托入座与起身 + 靠背/香槟金扶手舱壳三档全平调节）
   const bizMeshes = businessCar.pickMeshes
+  const handleBizSitOrStand = (i?: number): string | void => {
+    const s = businessCar.seats[i ?? 0]
+    if (!s) return
+    const bizSeatIdx = 1000 + s.index
+    if (player.seated?.index === bizSeatIdx) {
+      player.standUp()
+      engine.scenicHold = false
+      return '已起身返回过道'
+    }
+    return sitAtBusinessSeat(s)
+  }
+  const bizSeatLabel = (i?: number): string => {
+    const s = businessCar.seats[i ?? 0]
+    if (!s) return '商务座'
+    if (player.seated?.index === 1000 + s.index) return `${s.label}（点击起身）`
+    return `${s.label}（${s.machine.stageLabel} · 点击入座）`
+  }
   picker.register(bizMeshes.cushion, {
-    label: (i) => {
-      const s = businessCar.seats[i ?? 0]
-      return s ? `${s.label}（${s.machine.stageLabel} · 点击入座）` : '商务座'
-    },
-    onInteract: (i) => {
-      const s = businessCar.seats[i ?? 0]
-      if (!s) return
-      const bizSeatIdx = 1000 + s.index
-      if (player.seated?.index === bizSeatIdx) {
-        player.standUp()
-        engine.scenicHold = false
-        return '已起身返回过道'
-      }
-      player.sitInSeat({
-        index: bizSeatIdx,
-        label: s.label,
-        x: s.x,
-        z: s.z,
-        windowSide: s.windowSide,
-      })
-      engine.scenicHold = true
-      engine.noteActivity()
-      return `已入座 ${s.label} · 点击靠背可切换 坐姿⇄半躺⇄全平`
-    },
+    label: bizSeatLabel,
+    onInteract: handleBizSitOrStand,
     setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'cushion', on),
   })
+  picker.register(bizMeshes.legRest, {
+    label: bizSeatLabel,
+    onInteract: handleBizSitOrStand,
+    setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'legRest', on),
+  })
+  const handleBizCycle = (i?: number): string | void => {
+    const s = businessCar.seats[i ?? 0]
+    if (!s) return
+    s.machine.cycle()
+    sound.playTrayClick()
+    return `${s.label} 已切换为：${s.machine.stageLabel}`
+  }
+  const bizCycleLabel = (i?: number): string => {
+    const s = businessCar.seats[i ?? 0]
+    return s ? `${s.label} 电动调节（当前：${s.machine.stageLabel} · 点击切换）` : '商务座调节'
+  }
   picker.register(bizMeshes.back, {
-    label: (i) => {
-      const s = businessCar.seats[i ?? 0]
-      return s ? `${s.label} 电动调节（当前：${s.machine.stageLabel} · 点击切换）` : '商务座调节'
-    },
-    onInteract: (i) => {
-      const s = businessCar.seats[i ?? 0]
-      if (!s) return
-      s.machine.cycle()
-      sound.playTrayClick()
-      return `${s.label} 已切换为：${s.machine.stageLabel}`
-    },
+    label: bizCycleLabel,
+    onInteract: handleBizCycle,
     setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'back', on),
+  })
+  picker.register(bizMeshes.pod, {
+    label: bizCycleLabel,
+    onInteract: handleBizCycle,
+    setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'pod', on),
   })
 
   // 06 车餐车吧台意式咖啡机交互
@@ -510,6 +559,7 @@ export async function bootApp(): Promise<void> {
       engine.noteActivity()
     },
     onTap: (x, y) => {
+      touchActive = true
       const r = picker.interactAt(x, y, true)
       engine.noteActivity()
       if (r) {
@@ -517,7 +567,10 @@ export async function bootApp(): Promise<void> {
         if (r.toast) hud.toast(r.toast)
       }
     },
-    onActivity: () => engine.noteActivity(),
+    onActivity: () => {
+      touchActive = true
+      engine.noteActivity()
+    },
   })
   void touchControls
 
@@ -556,6 +609,7 @@ export async function bootApp(): Promise<void> {
       cursorPos = { x, y }
     },
     onPointerLockBlocked: () => {
+      if (touch || touchActive) return
       picker.setHoverEnabled(!touch)
       resumeTip.classList.remove('show')
       hud.toast('预览沙盒模式：按住鼠标拖拽转视角 · 直接点击座椅/物件交互', 3200)
@@ -579,6 +633,7 @@ export async function bootApp(): Promise<void> {
   document.getElementById('app')?.append(crosshair)
   if (!touch) crosshair.style.display = 'none'
   const resumeTip = document.createElement('div')
+  resumeTipEl = resumeTip
   resumeTip.id = 'resume-tip'
   resumeTip.className = 'hud'
   resumeTip.textContent = '已暂停 · 点击继续乘车探索'
@@ -594,9 +649,15 @@ export async function bootApp(): Promise<void> {
   document.addEventListener('pointerlockchange', () => {
     const locked = document.pointerLockElement === canvas
     crosshair.style.display = locked ? 'block' : 'none'
-    picker.setHoverEnabled(locked || (!touch && desktopControls.pointerLockBlocked))
+    picker.setHoverEnabled(locked || (!touch && !touchActive && desktopControls.pointerLockBlocked))
     const showResume =
-      !locked && !touch && !desktopControls.pointerLockBlocked && desktopControls.active && !hud.menuOpen
+      !locked &&
+      !touch &&
+      !touchActive &&
+      player.seated === null &&
+      !desktopControls.pointerLockBlocked &&
+      desktopControls.active &&
+      !hud.menuOpen
     resumeTip.classList.toggle('show', showResume)
     if (showResume && desktopControls.unlockCause === 'unexpected') {
       desktopControls.unlockCause = null

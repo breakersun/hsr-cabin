@@ -27,6 +27,8 @@ export interface SeatPose {
   z: number
   /** 靠左窗 -1 / 中间或过道 0 / 靠右窗 1 */
   windowSide: -1 | 0 | 1
+  /** 该车厢对应的安全过道中心 X（缺省 0.14 为 05 车二等座 3+2 过道，04 车商务座 1+2 过道为 -0.27） */
+  aisleX?: number
 }
 
 export class Player {
@@ -50,7 +52,7 @@ export class Player {
   onCorrupt: (() => void) | null = null
 
   private currentY = 1.55
-  private aisleReturn = { x: 0.12, z: -7.5 }
+  private aisleReturn = { x: 0.14, z: -7.5 }
   private seatTransitioning = false
   private targetPos = { x: 0, y: 1.55, z: -7.5 }
   /** 最近一次有限良好姿态（非有限时回退源） */
@@ -64,13 +66,10 @@ export class Player {
     if (this.yaw > Math.PI * 4 || this.yaw < -Math.PI * 4) this.yaw = this.yaw % (Math.PI * 2)
   }
 
-  /** 点击坐垫入座：平滑过渡到座位乘客眼位，记录起身过道安全落点。 */
+  /** 点击坐垫入座：平滑过渡到座位乘客眼位，始终按目标座位刷新该排安全过道落点（含座位间直接换座/跨车厢换座）。 */
   sitInSeat(pose: SeatPose): void {
     if (this.freeFly) this.freeFly = false
-    if (!this.seated) {
-      // 记录该排对应的安全过道中心 x = 0.14（介于左三连座 -0.345 与右双连座 +0.645 之间）
-      this.aisleReturn = { x: 0.14, z: pose.z }
-    }
+    this.aisleReturn = { x: pose.aisleX ?? 0.14, z: pose.z }
     this.seated = pose
     this.seatTransitioning = true
     this.targetPos = { x: pose.x, y: 1.13, z: pose.z - 0.04 }
@@ -99,7 +98,7 @@ export class Player {
       this.targetPos.y = 1.13 - ownReclineProgress * 0.035
       this.targetPos.z = this.seated.z - 0.04 - ownReclineProgress * 0.075
     }
-    const k = Math.min(1, dt * 8.5)
+    const k = Math.min(1, dt * 9.5)
     this.x += (this.targetPos.x - this.x) * k
     this.currentY += (this.targetPos.y - this.currentY) * k
     this.z += (this.targetPos.z - this.z) * k
@@ -108,7 +107,7 @@ export class Player {
       this.targetPos.y - this.currentY,
       this.targetPos.z - this.z,
     )
-    if (dist < 0.004) {
+    if (dist < 0.008) {
       this.x = this.targetPos.x
       this.currentY = this.targetPos.y
       this.z = this.targetPos.z
@@ -126,15 +125,27 @@ export class Player {
     this.moved = false
     if (input.forward === 0 && input.strafe === 0 && (input.lift ?? 0) === 0) return
 
+    const pushMag = Math.hypot(input.forward, input.strafe)
     // 入座状态下推动摇杆或按 WASD（幅度 > 0.28）自动平滑起身
     if (this.seated) {
-      if (Math.hypot(input.forward, input.strafe) > 0.28) {
+      if (pushMag > 0.28) {
         this.standUp()
         this.moved = true
       }
       return
     }
-    if (this.seatTransitioning) return
+    if (this.seatTransitioning) {
+      // 起身过渡接近过道中心且用户持续推摇杆/按键时提前吸附完成并无缝衔接行走，杜绝单手势推摇杆卡半途
+      if (pushMag > 0.28 && Math.hypot(this.targetPos.x - this.x, this.targetPos.z - this.z) < 0.24) {
+        const safe = world.resolve(this.targetPos.x, this.targetPos.z, 0, 0, 0, this.height, this.radius)
+        this.x = safe.x
+        this.z = safe.z
+        this.currentY = this.eyeY
+        this.seatTransitioning = false
+      } else {
+        return
+      }
+    }
 
     const sin = Math.sin(this.yaw)
     const cos = Math.cos(this.yaw)
