@@ -197,6 +197,59 @@ body {
   background: rgba(201, 161, 90, 0.32);
 }
 
+/* 本趟行程微缩路线进度条 */
+.route-map {
+  padding: 6px 6px 10px;
+}
+.route-track {
+  position: relative;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  margin: 0 10px 6px;
+}
+.route-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #c9a15a, #38bdf8);
+  transition: width 0.35s ease;
+}
+.route-stops {
+  display: flex;
+  justify-content: space-between;
+  gap: 2px;
+}
+.route-stop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: #8a94a0;
+}
+.route-stop .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3d4754;
+}
+.route-stop.passed .dot {
+  background: #c9a15a;
+}
+.route-stop.passed {
+  color: #e8e2d5;
+}
+.route-stop.active .dot {
+  background: #38bdf8;
+  box-shadow: 0 0 6px #38bdf8;
+}
+.route-stop.active {
+  color: #7dd3fc;
+  font-weight: 600;
+}
+
 /* 底部提示条 + 入座起身按钮 + 目标标签 */
 #bottom {
   left: 0;

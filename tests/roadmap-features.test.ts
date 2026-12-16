@@ -1,0 +1,134 @@
+import { describe, expect, it } from 'vitest'
+import {
+  BusinessSeatMachine,
+  LuggageSlotMachine,
+  SeatRowRotationMachine,
+  WcDoorMachine,
+} from '../src/interaction/machines'
+import { computeVisibleCarIndices } from '../src/world/consist'
+import { advanceSlotBiome, type BiomeId } from '../src/world/windowWorld'
+
+describe('Phase A–C 新增核心状态机', () => {
+  it('BusinessSeatMachine：三档循环（坐姿 0 → 半躺 0.5 → 全平 1 → 坐姿 0）平滑插值', () => {
+    const m = new BusinessSeatMachine(1.0)
+    expect(m.stage).toBe(0)
+    expect(m.stageLabel).toBe('坐姿')
+
+    m.cycle()
+    expect(m.stage).toBe(1)
+    expect(m.stageLabel).toBe('半躺')
+    for (let i = 0; i < 20; i++) m.update(0.05)
+    expect(m.progress).toBeCloseTo(0.5, 4)
+
+    m.cycle()
+    expect(m.stage).toBe(2)
+    expect(m.stageLabel).toBe('全平卧姿')
+    for (let i = 0; i < 20; i++) m.update(0.05)
+    expect(m.progress).toBeCloseTo(1.0, 4)
+
+    m.cycle()
+    expect(m.stage).toBe(0)
+    for (let i = 0; i < 30; i++) m.update(0.05)
+    expect(m.progress).toBeCloseTo(0, 4)
+  })
+
+  it('LuggageSlotMachine：空位 → 放上行李 → 稳妥安放 → 取下回空位', () => {
+    const m = new LuggageSlotMachine(0.5)
+    expect(m.state).toBe('empty')
+    expect(m.toggle()).toBe(true)
+    expect(m.state).toBe('stowing')
+    // 动画中忽略连击
+    expect(m.toggle()).toBe(false)
+    for (let i = 0; i < 15; i++) m.update(0.05)
+    expect(m.state).toBe('stowed')
+    expect(m.progress).toBe(1)
+
+    expect(m.toggle()).toBe(true)
+    expect(m.state).toBe('retrieving')
+    for (let i = 0; i < 15; i++) m.update(0.05)
+    expect(m.state).toBe('empty')
+    expect(m.progress).toBe(0)
+  })
+
+  it('SeatRowRotationMachine：0° ⇄ 180° 平滑旋转（四人面对面模式）', () => {
+    const m = new SeatRowRotationMachine(0.8)
+    expect(m.angleRad).toBe(0)
+    expect(m.toggle()).toBe(true)
+    for (let i = 0; i < 20; i++) m.update(0.05)
+    expect(m.progress).toBe(1)
+    expect(m.angleRad).toBeCloseTo(Math.PI, 4)
+
+    expect(m.toggle()).toBe(false)
+    for (let i = 0; i < 20; i++) m.update(0.05)
+    expect(m.angleRad).toBeCloseTo(0, 4)
+  })
+
+  it('WcDoorMachine：门关时内部自动裁剪，推开后可通行，反锁时联动占用状态', () => {
+    const m = new WcDoorMachine(0.5)
+    expect(m.isPassable).toBe(false)
+    expect(m.isInteriorVisible).toBe(false)
+
+    m.toggleDoor()
+    m.update(0.1)
+    expect(m.isInteriorVisible).toBe(true)
+    for (let i = 0; i < 12; i++) m.update(0.05)
+    expect(m.isPassable).toBe(true)
+
+    // 反锁自动关门但保持内部可见（玩家人在里面）
+    expect(m.toggleLock()).toBe(true)
+    expect(m.open).toBe(false)
+    expect(m.locked).toBe(true)
+    expect(m.isInteriorVisible).toBe(true)
+  })
+})
+
+describe('Phase A 无缝地貌槽位绕回过渡（消除池化瞬切）', () => {
+  it('未绕回前保持旧地貌不变，滑出车尾绕回前方后才刷新为新地貌', () => {
+    const span = 460
+    const slot: { zBase: number; slotBiome: BiomeId; lastCycle: number } = {
+      zBase: 100,
+      slotBiome: 'waterTown',
+      lastCycle: Math.floor(-100 / span), // -1
+    }
+    // 列车前进 50m，槽位仍在车窗视野内（cycle 仍为 -1）→ 不得瞬切！
+    expect(advanceSlotBiome(slot, 50, span, 'metroCity')).toBe(false)
+    expect(slot.slotBiome).toBe('waterTown')
+
+    // 列车继续前进到 120m，该槽位滑出车尾绕回前方（cycle 变为 0）→ 切换为新地貌
+    expect(advanceSlotBiome(slot, 120, span, 'metroCity')).toBe(true)
+    expect(slot.slotBiome).toBe('metroCity')
+  })
+})
+
+describe('Phase B 多车厢分块距离裁剪（守住移动端性能红线）', () => {
+  const cars = [
+    { id: 'cafe' as const, zMin: -34.5, zMax: -11.5 },
+    { id: 'economy' as const, zMin: -11.5, zMax: 11.5 },
+    { id: 'business' as const, zMin: 11.5, zMax: 34.5 },
+    { id: 'cab' as const, zMin: 34.5, zMax: 39.0 },
+  ]
+
+  it('在二等座中央（z = 0）时仅渲染二等座本身，隐藏远端车厢省 Draw Call', () => {
+    const r = computeVisibleCarIndices(0, cars)
+    expect(r.currentIdx).toBe(1)
+    expect(r.visible).toEqual([false, true, false, false])
+  })
+
+  it('走近前通过台（z = 8.0）时提前预加载商务座，餐车与司机室保持裁剪', () => {
+    const r = computeVisibleCarIndices(8.0, cars)
+    expect(r.currentIdx).toBe(1)
+    expect(r.visible).toEqual([false, true, true, false])
+  })
+
+  it('进入商务座（z = 24.0）时透过透明玻璃门始终可见司机室', () => {
+    const r = computeVisibleCarIndices(24.0, cars)
+    expect(r.currentIdx).toBe(2)
+    expect(r.visible).toEqual([false, false, true, true])
+  })
+
+  it('进入餐车后部（z = -25.0）时仅渲染餐车本身', () => {
+    const r = computeVisibleCarIndices(-25.0, cars)
+    expect(r.currentIdx).toBe(0)
+    expect(r.visible).toEqual([true, false, false, false])
+  })
+})

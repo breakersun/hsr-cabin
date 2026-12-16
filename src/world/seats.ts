@@ -19,7 +19,7 @@ import {
   Vector3,
 } from 'three'
 import { makeAabb, type AABB } from '../physics/collision'
-import { BackrestMachine, TrayMachine } from '../interaction/machines'
+import { BackrestMachine, SeatRowRotationMachine, TrayMachine } from '../interaction/machines'
 import type { MaterialLibrary } from './materials'
 import { mergeBufferGeometries, roundedBoxGeometry } from './geo'
 
@@ -38,6 +38,7 @@ export interface SeatRef {
   index: number
   row: number // 0 起
   col: number
+  bankIndex: number // 0..23（每排左三连座=row*2，右双连座=row*2+1）
   label: string // 如 "5排F座"
   x: number
   z: number
@@ -46,24 +47,41 @@ export interface SeatRef {
   tray: TrayMachine
 }
 
+export interface SeatBankRef {
+  index: number
+  row: number
+  side: 'left' | 'right'
+  centerX: number
+  z: number
+  label: string
+  rotation: SeatRowRotationMachine
+}
+
 const DEG = Math.PI / 180
 const AXIS_X = new Vector3(1, 0, 0)
+const AXIS_Y = new Vector3(0, 1, 0)
 
 export class SeatRows {
   group = new Group()
   colliders: AABB[] = []
   seats: SeatRef[] = []
+  banks: SeatBankRef[] = []
   private cushionMesh: InstancedMesh
   private backMesh: InstancedMesh
   private headMesh: InstancedMesh
   private pocketMesh: InstancedMesh
   private trayMesh: InstancedMesh
+  private armsMesh: InstancedMesh
+  private pedalMesh: InstancedMesh
   private dirty = new Set<number>()
+  private dirtyBanks = new Set<number>()
   private mStatic = new Matrix4()
+  private mBank = new Matrix4()
   private mBack = new Matrix4()
   private mTray = new Matrix4()
   private pos = new Vector3()
   private quat = new Quaternion()
+  private quatBank = new Quaternion()
   private scaleOne = new Vector3(1, 1, 1)
   private scaleTmp = new Vector3(1, 1, 1)
   private highlightColor = new Color(1.55, 1.32, 0.88)
@@ -98,10 +116,13 @@ export class SeatRows {
       roundedBoxGeometry(0.056, 0.48, 0.042, 0.016, 1).translate(0.172, 0.37, 0.032),
     ])
 
-    // 4. 白色织物头枕巾（覆于靠背顶部正反面 + 软头枕垫）
+    // 4. 白色织物头枕巾 + 靠背网袋内容物（露出一角的《旅途杂志》、安全须知折页与清洁袋，0 新增 Draw Call！）
     const headGeo = mergeBufferGeometries([
       roundedBoxGeometry(0.31, 0.17, 0.106, 0.026, 2).translate(0, 0.66, 0.018),
       roundedBoxGeometry(0.28, 0.11, 0.022, 0.01, 1).translate(0, 0.63, -0.044), // 背面垂片
+      // 网袋内露出一角的《旅途杂志》与安全须知折页
+      new BoxGeometry(0.145, 0.12, 0.008).rotateZ(0.07).translate(-0.075, 0.31, -0.055),
+      new BoxGeometry(0.11, 0.105, 0.006).rotateZ(-0.05).translate(0.072, 0.305, -0.056),
     ])
 
     // 5. 椅背背面护板 + 小桌板旋转锁扣 + 弹性杂物网袋 + 扶手起身握把
@@ -131,15 +152,19 @@ export class SeatRows {
     shadowPlane.rotateX(-Math.PI / 2)
     const benchShadows = new InstancedMesh(shadowPlane, mats.contactShadow, SEAT.rows * 2)
 
+    // 9. 过道侧整排 180° 旋转脚踏锁扣（24 组，点击即可将整排转向形成四人面对面模式）
+    const pedalGeo = roundedBoxGeometry(0.095, 0.048, 0.15, 0.012, 1)
+    this.pedalMesh = new InstancedMesh(pedalGeo, mats.metal, SEAT.rows * 2)
+
     const legs = new InstancedMesh(legGeo, mats.seatFrame, n)
     this.cushionMesh = new InstancedMesh(cushionGeo, mats.seatFabric, n)
     this.backMesh = new InstancedMesh(backGeo, mats.seatFabric, n)
     this.headMesh = new InstancedMesh(headGeo, mats.headrest, n)
     this.pocketMesh = new InstancedMesh(pocketGeo, mats.darkPanel, n)
     this.trayMesh = new InstancedMesh(trayGeo, mats.tray, n)
-    const arms = new InstancedMesh(armGeo, mats.armrest, armCount)
+    this.armsMesh = new InstancedMesh(armGeo, mats.armrest, armCount)
 
-    this.group.add(benchShadows)
+    this.group.add(benchShadows, this.pedalMesh)
     for (const m of [
       legs,
       this.cushionMesh,
@@ -147,7 +172,7 @@ export class SeatRows {
       this.headMesh,
       this.pocketMesh,
       this.trayMesh,
-      arms,
+      this.armsMesh,
     ]) {
       m.castShadow = shadows
       m.receiveShadow = shadows
@@ -156,19 +181,45 @@ export class SeatRows {
     }
 
     this.quat.identity()
-    let armIdx = 0
     for (let row = 0; row < SEAT.rows; row++) {
       const z = SEAT.zFirst - row * SEAT.pitch
+      // 左右两组座椅排（用于 180° 整排旋转）
+      const leftBankIdx = row * 2
+      const rightBankIdx = row * 2 + 1
+      this.banks.push(
+        {
+          index: leftBankIdx,
+          row,
+          side: 'left',
+          centerX: -0.98,
+          z,
+          label: `${row + 1}排左三连座`,
+          rotation: new SeatRowRotationMachine(),
+        },
+        {
+          index: rightBankIdx,
+          row,
+          side: 'right',
+          centerX: 1.12,
+          z,
+          label: `${row + 1}排右双连座`,
+          rotation: new SeatRowRotationMachine(),
+        },
+      )
+
+      // 过道侧脚踏旋转触发器
+      this.mStatic.compose(this.pos.set(-0.33, 0.04, z + 0.06), this.quat, this.scaleOne)
+      this.pedalMesh.setMatrixAt(leftBankIdx, this.mStatic)
+      this.mStatic.compose(this.pos.set(0.63, 0.04, z + 0.06), this.quat, this.scaleOne)
+      this.pedalMesh.setMatrixAt(rightBankIdx, this.mStatic)
+
       for (let col = 0; col < 5; col++) {
         const x = col < 3 ? (SEAT.xTriple[col] ?? 0) : (SEAT.xDouble[col - 3] ?? 0)
         const idx = row * 5 + col
         this.mStatic.compose(this.pos.set(x, 0, z), this.quat, this.scaleOne)
         legs.setMatrixAt(idx, this.mStatic)
-        this.mStatic.compose(this.pos.set(x, 0.365, z + 0.03), this.quat, this.scaleOne)
-        this.cushionMesh.setMatrixAt(idx, this.mStatic)
 
         const tray = new TrayMachine()
-        // 默认在少数无人排（如第 4 排 A 座、第 8 排 F 座）预先放下小桌板配合窗边茶杯电脑营造真实感
         if ((row === 3 && col === 0) || (row === 7 && col === 4)) {
           tray.state = 'deployed'
           tray.openness = 1
@@ -183,6 +234,7 @@ export class SeatRows {
           index: idx,
           row,
           col,
+          bankIndex: col < 3 ? leftBankIdx : rightBankIdx,
           label: `${row + 1}排${SEAT.letters[col]}座`,
           x,
           z,
@@ -192,28 +244,14 @@ export class SeatRows {
         })
         this.dirty.add(idx)
       }
-
-      // 扶手：三连座 4 根 + 双连座 3 根（D/F 中间扶手略宽）
-      const armSpecs: [number, number][] = [
-        [-1.635, 0.9],
-        [-1.205, 1.0],
-        [-0.755, 1.0],
-        [-0.315, 1.0],
-        [0.645, 1.0],
-        [1.12, 1.35],
-        [1.595, 0.9],
-      ]
-      for (const [ax, sx] of armSpecs) {
-        this.mStatic.compose(this.pos.set(ax, 0.575, z + 0.01), this.quat, this.scaleTmp.set(sx, 1, 1))
-        arms.setMatrixAt(armIdx, this.mStatic)
-        armIdx++
-      }
+      this.dirtyBanks.add(leftBankIdx)
+      this.dirtyBanks.add(rightBankIdx)
 
       // 贴地软接触阴影（左三连座 + 右双连座）
       this.mStatic.compose(this.pos.set(-0.98, 0.003, z - 0.06), this.quat, this.scaleTmp.set(1.48, 1, 0.82))
-      benchShadows.setMatrixAt(row * 2, this.mStatic)
+      benchShadows.setMatrixAt(leftBankIdx, this.mStatic)
       this.mStatic.compose(this.pos.set(1.13, 0.003, z - 0.06), this.quat, this.scaleTmp.set(1.12, 1, 0.82))
-      benchShadows.setMatrixAt(row * 2 + 1, this.mStatic)
+      benchShadows.setMatrixAt(rightBankIdx, this.mStatic)
 
       // 碰撞 AABB：过道 x ∈ [-0.34, +0.64] 净宽 0.98m 完全畅通
       const zc = z - 0.08
@@ -223,31 +261,115 @@ export class SeatRows {
       )
     }
     legs.instanceMatrix.needsUpdate = true
-    this.cushionMesh.instanceMatrix.needsUpdate = true
-    arms.instanceMatrix.needsUpdate = true
+    this.pedalMesh.instanceMatrix.needsUpdate = true
     benchShadows.instanceMatrix.needsUpdate = true
 
-    // 高亮支持：instanceColor 初始化为白色（靠背 / 小桌板 / 坐垫 均可拾取高亮）
-    for (const mesh of [this.backMesh, this.trayMesh, this.cushionMesh]) {
-      for (let i = 0; i < n; i++) mesh.setColorAt(i, this.normalColor)
+    // 高亮支持：instanceColor 初始化为白色
+    for (const mesh of [this.backMesh, this.trayMesh, this.cushionMesh, this.pedalMesh]) {
+      const cnt = mesh.count
+      for (let i = 0; i < cnt; i++) mesh.setColorAt(i, this.normalColor)
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+    }
+
+    this.update(0)
+  }
+
+  /** 供射线拾取暴露的可交互部件（含坐垫入座 + 整排旋转脚踏）。 */
+  get pickMeshes(): {
+    back: InstancedMesh
+    tray: InstancedMesh
+    cushion: InstancedMesh
+    pedal: InstancedMesh
+  } {
+    return {
+      back: this.backMesh,
+      tray: this.trayMesh,
+      cushion: this.cushionMesh,
+      pedal: this.pedalMesh,
     }
   }
 
-  /** 供射线拾取暴露的可交互部件（含坐垫点击入座）。 */
-  get pickMeshes(): { back: InstancedMesh; tray: InstancedMesh; cushion: InstancedMesh } {
-    return { back: this.backMesh, tray: this.trayMesh, cushion: this.cushionMesh }
+  /** 点击过道脚踏触发整排 180° 旋转（四人面对面模式）。 */
+  toggleBankRotation(bankIndex: number): string {
+    const bank = this.banks[bankIndex]
+    if (!bank) return ''
+    const rev = bank.rotation.toggle()
+    this.dirtyBanks.add(bankIndex)
+    return rev ? `${bank.label} 已旋转 180°（面对面模式）` : `${bank.label} 已恢复正向朝前`
   }
 
-  setHighlight(index: number, part: 'back' | 'tray' | 'cushion', on: boolean): void {
+  setHighlight(index: number, part: 'back' | 'tray' | 'cushion' | 'pedal', on: boolean): void {
     const mesh =
-      part === 'back' ? this.backMesh : part === 'tray' ? this.trayMesh : this.cushionMesh
+      part === 'back'
+        ? this.backMesh
+        : part === 'tray'
+          ? this.trayMesh
+          : part === 'cushion'
+            ? this.cushionMesh
+            : this.pedalMesh
     mesh.setColorAt(index, on ? this.highlightColor : this.normalColor)
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
   }
 
+  private updateBankMatrices(bank: SeatBankRef): void {
+    const angle = bank.rotation.angleRad
+    this.quatBank.setFromAxisAngle(AXIS_Y, angle)
+    this.mBank.compose(this.pos.set(bank.centerX, 0, bank.z), this.quatBank, this.scaleOne)
+
+    // 刷新该排坐垫与扶手
+    const cols = bank.side === 'left' ? [0, 1, 2] : [3, 4]
+    for (const col of cols) {
+      const idx = bank.row * 5 + col
+      const seat = this.seats[idx]
+      if (!seat) continue
+      const lx = seat.x - bank.centerX
+      this.quat.identity()
+      this.mStatic.compose(this.pos.set(lx, 0.365, 0.03), this.quat, this.scaleOne)
+      this.mStatic.premultiply(this.mBank)
+      this.cushionMesh.setMatrixAt(idx, this.mStatic)
+      this.dirty.add(idx)
+    }
+
+    const armSpecs: [number, number][] =
+      bank.side === 'left'
+        ? [
+            [-1.635, 0.9],
+            [-1.205, 1.0],
+            [-0.755, 1.0],
+            [-0.315, 1.0],
+          ]
+        : [
+            [0.645, 1.0],
+            [1.12, 1.35],
+            [1.595, 0.9],
+          ]
+    const armBase = bank.row * 7 + (bank.side === 'left' ? 0 : 4)
+    this.quat.identity()
+    armSpecs.forEach(([ax, sx], k) => {
+      this.mStatic.compose(this.pos.set(ax - bank.centerX, 0.575, 0.01), this.quat, this.scaleTmp.set(sx, 1, 1))
+      this.mStatic.premultiply(this.mBank)
+      this.armsMesh.setMatrixAt(armBase + k, this.mStatic)
+    })
+  }
+
   update(dt: number): boolean {
     let anyAnimating = false
+    for (const bank of this.banks) {
+      if (bank.rotation.update(dt)) {
+        anyAnimating = true
+        this.dirtyBanks.add(bank.index)
+      }
+    }
+    if (this.dirtyBanks.size > 0) {
+      for (const bi of this.dirtyBanks) {
+        const bank = this.banks[bi]
+        if (bank) this.updateBankMatrices(bank)
+      }
+      this.dirtyBanks.clear()
+      this.cushionMesh.instanceMatrix.needsUpdate = true
+      this.armsMesh.instanceMatrix.needsUpdate = true
+    }
+
     for (const seat of this.seats) {
       const wasStill = seat.back.state === 'upright' || seat.back.state === 'reclined'
       seat.back.update(dt)
@@ -263,13 +385,22 @@ export class SeatRows {
     for (const idx of this.dirty) {
       const seat = this.seats[idx]
       if (!seat) continue
-      // 靠背（头枕巾/背袋随动）：绕 X 轴负角 = 上端向车尾（-Z）后仰
+      const bank = this.banks[seat.bankIndex]
+      const angle = bank ? bank.rotation.angleRad : 0
+      const cx = bank ? bank.centerX : seat.x
+      const lx = seat.x - cx
+
+      this.quatBank.setFromAxisAngle(AXIS_Y, angle)
+      this.mBank.compose(this.pos.set(cx, 0, seat.z), this.quatBank, this.scaleOne)
+
+      // 靠背（头枕巾/背袋随动）：绕局部 X 轴负角 = 上端向后仰，再叠加整排旋转矩阵
       this.quat.setFromAxisAngle(AXIS_X, -seat.back.angleDeg * DEG)
-      this.mBack.compose(this.pos.set(seat.x, SEAT.pivotY, seat.z + SEAT.backDz), this.quat, this.scaleOne)
+      this.mBack.compose(this.pos.set(lx, SEAT.pivotY, SEAT.backDz), this.quat, this.scaleOne)
+      this.mBack.premultiply(this.mBank)
       this.backMesh.setMatrixAt(idx, this.mBack)
       this.headMesh.setMatrixAt(idx, this.mBack)
       this.pocketMesh.setMatrixAt(idx, this.mBack)
-      // 小桌板：挂在靠背背面局部 (0, 0.50, -0.066)，展开 0→+90° 水平朝向后排乘客
+      // 小桌板：挂在靠背背面局部 (0, 0.50, -0.066)，展开 0→+90°
       this.quat.setFromAxisAngle(AXIS_X, seat.tray.openness * 90 * DEG)
       this.mTray.compose(this.pos.set(0, 0.5, -0.066), this.quat, this.scaleOne)
       this.mTray.premultiply(this.mBack)

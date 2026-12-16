@@ -15,6 +15,8 @@ export class Soundscape {
   private rumbleFilter: BiquadFilterNode | null = null
   private windGain: GainNode | null = null
   private windFilter: BiquadFilterNode | null = null
+  private rainGain: GainNode | null = null
+  private rainFilter: BiquadFilterNode | null = null
   private noiseBuffer: AudioBuffer | null = null
   private lastWhooshAt = 0
 
@@ -118,10 +120,33 @@ export class Soundscape {
     src2.start()
     this.windFilter = f2
     this.windGain = g2
+
+    // 3) 小雨敲打双层车窗细密雨声声道（晴天静音）
+    const src3 = ctx.createBufferSource()
+    src3.buffer = buf
+    src3.loop = true
+    const f3 = ctx.createBiquadFilter()
+    f3.type = 'highpass'
+    f3.frequency.value = 1450
+    f3.Q.value = 0.65
+    const g3 = ctx.createGain()
+    g3.gain.value = 0.0001
+    src3.connect(f3)
+    f3.connect(g3)
+    g3.connect(master)
+    src3.start()
+    this.rainFilter = f3
+    this.rainGain = g3
   }
 
-  /** 每帧同步车速、隧道深度、会车脉冲与报站钟声。 */
-  update(speedKmh: number, tunnelAmount: number, passingPulse: number, stationChime: boolean): void {
+  /** 每帧同步车速、隧道深度、会车脉冲、报站钟声与小雨雨声。 */
+  update(
+    speedKmh: number,
+    tunnelAmount: number,
+    passingPulse: number,
+    stationChime: boolean,
+    rainAmount = 0,
+  ): void {
     if (!this.enabled || !this.ctx || !this.rumbleGain || !this.rumbleFilter || !this.windGain || !this.windFilter) {
       return
     }
@@ -139,6 +164,13 @@ export class Soundscape {
     const windFreq = 260 + spdNorm * 190 - tunnelAmount * 75
     this.windGain.gain.setTargetAtTime(windLevel, now, 0.1)
     this.windFilter.frequency.setTargetAtTime(Math.max(140, windFreq), now, 0.1)
+
+    // 小雨打窗声（进隧道自动消音）
+    if (this.rainGain && this.rainFilter) {
+      const rLevel = rainAmount * (1 - tunnelAmount) * (0.045 + spdNorm * 0.05)
+      this.rainGain.gain.setTargetAtTime(Math.max(0.0001, rLevel), now, 0.12)
+      this.rainFilter.frequency.setTargetAtTime(1350 + spdNorm * 550, now, 0.15)
+    }
 
     if (passingPulse > 0.85 && now - this.lastWhooshAt > 2.5) {
       this.lastWhooshAt = now
@@ -174,6 +206,97 @@ export class Soundscape {
     g.connect(this.masterGain)
     src.start(now)
     src.stop(now + 0.55)
+  }
+
+  /** 感应滑门气动开合声 */
+  playDoorSound(): void {
+    if (!this.enabled || !this.ctx || !this.masterGain || !this.noiseBuffer) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const src = ctx.createBufferSource()
+    src.buffer = this.noiseBuffer
+    src.loop = true
+
+    const bp = ctx.createBiquadFilter()
+    bp.type = 'bandpass'
+    bp.Q.value = 2.0
+    bp.frequency.setValueAtTime(920, now)
+    bp.frequency.exponentialRampToValueAtTime(420, now + 0.36)
+
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.001, now)
+    g.gain.linearRampToValueAtTime(0.08, now + 0.05)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.4)
+
+    src.connect(bp)
+    bp.connect(g)
+    g.connect(this.masterGain)
+    src.start(now)
+    src.stop(now + 0.42)
+  }
+
+  /** 电茶炉 / 咖啡机水流与蒸汽嘶声 */
+  playBoilerPour(): void {
+    if (!this.enabled || !this.ctx || !this.masterGain || !this.noiseBuffer) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const src = ctx.createBufferSource()
+    src.buffer = this.noiseBuffer
+    src.loop = true
+
+    const bp = ctx.createBiquadFilter()
+    bp.type = 'bandpass'
+    bp.Q.value = 1.6
+    bp.frequency.setValueAtTime(1100, now)
+    bp.frequency.linearRampToValueAtTime(1850, now + 1.4)
+
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.001, now)
+    g.gain.linearRampToValueAtTime(0.11, now + 0.15)
+    g.gain.setValueAtTime(0.09, now + 1.1)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.6)
+
+    src.connect(bp)
+    bp.connect(g)
+    g.connect(this.masterGain)
+    src.start(now)
+    src.stop(now + 1.65)
+  }
+
+  /** 小桌板/靠背旋转锁扣清脆咔嗒声 */
+  playTrayClick(): void {
+    if (!this.enabled || !this.ctx || !this.masterGain) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const osc = ctx.createOscillator()
+    osc.type = 'triangle'
+    osc.frequency.setValueAtTime(520, now)
+    osc.frequency.exponentialRampToValueAtTime(140, now + 0.045)
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.12, now)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.05)
+    osc.connect(g)
+    g.connect(this.masterGain)
+    osc.start(now)
+    osc.stop(now + 0.055)
+  }
+
+  /** 行李箱放上行李架的沉稳轻响 */
+  playLuggageThud(): void {
+    if (!this.enabled || !this.ctx || !this.masterGain) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const osc = ctx.createOscillator()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(135, now)
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.12)
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.16, now)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.14)
+    osc.connect(g)
+    g.connect(this.masterGain)
+    osc.start(now)
+    osc.stop(now + 0.15)
   }
 
   /** 经典动车组柔和“叮—咚”报站双音提示 */

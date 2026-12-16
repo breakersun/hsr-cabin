@@ -1,0 +1,19 @@
+{
+  "name": "HSR-Cabin · 高铁车厢 3D 漫游",
+  "short_name": "HSR-Cabin",
+  "description": "在浏览器里第一人称漫游中国标准动车组（司机室、商务座、二等座、餐车），纯程序化、移动端优先流畅运行。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#101418",
+  "theme_color": "#101418",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

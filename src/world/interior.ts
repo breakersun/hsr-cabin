@@ -32,7 +32,7 @@ import {
   Vector3,
 } from 'three'
 import { makeAabb, type AABB } from '../physics/collision'
-import { BoilerMachine, CurtainMachine } from '../interaction/machines'
+import { BoilerMachine, CurtainMachine, LuggageSlotMachine, WcDoorMachine } from '../interaction/machines'
 import { WINDOW_BAYS } from './cabin'
 import type { MaterialLibrary } from './materials'
 import {
@@ -41,6 +41,7 @@ import {
   mergeBufferGeometries,
   roundedBoxGeometry,
   type BoxSpec,
+  type SharedStaticBuckets,
 } from './geo'
 
 export interface CurtainRef {
@@ -57,7 +58,18 @@ export interface LampRef {
   on: boolean
 }
 
+export interface LuggageSlotRef {
+  index: number
+  bagInstanceId: number
+  side: -1 | 1
+  z: number
+  label: string
+  hex: number
+  machine: LuggageSlotMachine
+}
+
 const DEG = Math.PI / 180
+const AXIS_Y = new Vector3(0, 1, 0)
 
 function steamTexture(): CanvasTexture {
   const c = document.createElement('canvas')
@@ -151,7 +163,7 @@ function buildServiceSignAtlas(): MeshBasicMaterial {
   ctx.fillText('RESIDUAL', 189, 88)
   ctx.restore()
 
-  // Tile 2 (512..768): WC 无人指示牌
+  // Tile 2 (512..768): WC 卫生间指示牌
   ctx.save()
   ctx.translate(512, 0)
   ctx.fillStyle = '#131b24'
@@ -165,10 +177,10 @@ function buildServiceSignAtlas(): MeshBasicMaterial {
   ctx.fill()
   ctx.fillStyle = '#f2efe8'
   ctx.font = 'bold 30px system-ui, "PingFang SC", sans-serif'
-  ctx.fillText('WC 无人', 78, 62)
+  ctx.fillText('WC 卫生间', 74, 62)
   ctx.fillStyle = '#9aa8b8'
   ctx.font = '16px system-ui, sans-serif'
-  ctx.fillText('VACANT · 卫生间', 78, 92)
+  ctx.fillText('点击推门进入', 78, 92)
   ctx.restore()
 
   const tex = new CanvasTexture(c)
@@ -208,13 +220,25 @@ export class Interior {
   colliders: AABB[] = []
   curtains: CurtainRef[] = []
   lamps: LampRef[] = []
+  luggageSlots: LuggageSlotRef[] = []
   boiler = new BoilerMachine()
+  wcDoor = new WcDoorMachine()
   boilerPos = { x: -1.35, y: 1.04, z: -4.32 }
+  readonly wcDoorCollider: AABB = makeAabb(-0.62, 1.0, -7.52, 0.08, 1.0, 0.42)
 
+  private bagsMesh!: InstancedMesh
+  private luggageSlotMesh!: InstancedMesh
   private curtainMesh!: InstancedMesh
   private lampDiscMesh!: InstancedMesh
   private lampConeMesh!: InstancedMesh
   private boilerBody!: Mesh
+  private wcDoorMesh!: Mesh
+  private wcLockMesh!: Mesh
+  private wcLockMat!: MeshStandardMaterial
+  private wcInteriorGroup = new Group()
+  private lastWcPassable = false
+  private onWcPassableChange?: (passable: boolean) => void
+
   private cup!: Mesh
   private water!: Mesh
   private ledMat!: MeshStandardMaterial
@@ -232,16 +256,16 @@ export class Interior {
   private steamTex!: CanvasTexture
   private disposables: { dispose(): void }[] = []
 
-  constructor(mats: MaterialLibrary, public shadows: boolean) {
-    // 跨子区域共享几何桶：把所有同材质静态构件一次性合成为单 Mesh，极大压缩 Draw Calls
+  constructor(mats: MaterialLibrary, public shadows: boolean, sharedBuckets?: SharedStaticBuckets) {
+    // 跨子区域共享几何桶：直接合并 cabin.ts 与 interior.ts 的同材质静态网格，直降 6 Draw Calls
     const rackGeos: BufferGeometry[] = []
-    const glassGeos: BufferGeometry[] = []
-    const darkGeos: BufferGeometry[] = []
-    const wallGeos: BufferGeometry[] = []
-    const metalGeos: BufferGeometry[] = []
-    const woodGeos: BufferGeometry[] = []
+    const glassGeos: BufferGeometry[] = sharedBuckets ? sharedBuckets.glass : []
+    const darkGeos: BufferGeometry[] = sharedBuckets ? sharedBuckets.darkPanel : []
+    const wallGeos: BufferGeometry[] = sharedBuckets ? sharedBuckets.wallUpper : []
+    const metalGeos: BufferGeometry[] = sharedBuckets ? sharedBuckets.metal : []
+    const woodGeos: BufferGeometry[] = sharedBuckets ? sharedBuckets.wood : []
     const porcelainGeos: BufferGeometry[] = []
-    const redGeos: BufferGeometry[] = []
+    const redGeos: BufferGeometry[] = sharedBuckets ? sharedBuckets.safetyRed : []
     const signAtlasGeos: BufferGeometry[] = []
 
     const suitGeo = buildSuitcaseGeometry()
@@ -276,22 +300,68 @@ export class Interior {
     this.buildBoiler(mats, darkGeos, porcelainGeos, glassGeos, signAtlasGeos)
     this.collectCabinMicroProps(metalGeos, darkGeos, porcelainGeos)
 
-    // 统一构建全车厢 17 只行李箱（顶置行李架 10 + 三层大件行李柜 7 = 1 个 InstancedMesh！）
-    const bags = new InstancedMesh(suitGeo, bagMat, luggageInstances.length)
+    // 4 个可交互行李架空位（点击放上/取下随身拉杆箱）
+    const slotDefs: { side: -1 | 1; z: number; label: string; hex: number }[] = [
+      { side: 1, z: 5.4, label: '右行李架 3-4排空位', hex: 0xc98a4b },
+      { side: -1, z: 3.8, label: '左行李架 5排空位', hex: 0x3b6e8c },
+      { side: 1, z: 2.5, label: '右行李架 6-7排空位', hex: 0x8f3a3a },
+      { side: -1, z: -1.1, label: '左行李架 10排空位', hex: 0x456b52 },
+    ]
+    const slotMarkerGeo = roundedBoxGeometry(0.32, 0.024, 0.48, 0.01, 1)
+    const slotMarkerMat = new MeshStandardMaterial({
+      color: 0xc9a15a,
+      emissive: 0xc9a15a,
+      emissiveIntensity: 0.25,
+      transparent: true,
+      opacity: 0.55,
+      roughness: 0.4,
+    })
+    this.disposables.push(slotMarkerMat)
+    this.luggageSlotMesh = new InstancedMesh(slotMarkerGeo, slotMarkerMat, slotDefs.length)
+    slotDefs.forEach((def, idx) => {
+      const bagInstanceId = luggageInstances.length
+      luggageInstances.push({
+        x: def.side * 1.32,
+        y: 1.9 + 0.11,
+        z: def.z,
+        sx: 0.001,
+        sy: 0.001,
+        sz: 0.001,
+        yaw: 0.05 * def.side,
+        hex: def.hex,
+      })
+      this.luggageSlots.push({
+        index: idx,
+        bagInstanceId,
+        side: def.side,
+        z: def.z,
+        label: def.label,
+        hex: def.hex,
+        machine: new LuggageSlotMachine(),
+      })
+      this.quatTmp.identity()
+      this.mTmp.compose(this.posTmp.set(def.side * 1.32, 1.905, def.z), this.quatTmp, this.scaleTmp.set(1, 1, 1))
+      this.luggageSlotMesh.setMatrixAt(idx, this.mTmp)
+    })
+    this.luggageSlotMesh.instanceMatrix.needsUpdate = true
+    this.group.add(this.luggageSlotMesh)
+
+    // 统一构建全车厢行李箱（静态 17 + 动态交互 4 = 1 个 InstancedMesh！）
+    this.bagsMesh = new InstancedMesh(suitGeo, bagMat, luggageInstances.length)
+    this.bagsMesh.instanceMatrix.setUsage(DynamicDrawUsage)
     const q = new Quaternion()
     const c = new Color()
-    const axisY = new Vector3(0, 1, 0)
     luggageInstances.forEach((b, i) => {
-      q.setFromAxisAngle(axisY, b.yaw)
+      q.setFromAxisAngle(AXIS_Y, b.yaw)
       this.mTmp.compose(this.posTmp.set(b.x, b.y, b.z), q, this.scaleTmp.set(b.sx, b.sy, b.sz))
-      bags.setMatrixAt(i, this.mTmp)
-      bags.setColorAt(i, c.setHex(b.hex))
+      this.bagsMesh.setMatrixAt(i, this.mTmp)
+      this.bagsMesh.setColorAt(i, c.setHex(b.hex))
     })
-    bags.instanceMatrix.needsUpdate = true
-    if (bags.instanceColor) bags.instanceColor.needsUpdate = true
-    this.group.add(bags)
+    this.bagsMesh.instanceMatrix.needsUpdate = true
+    if (this.bagsMesh.instanceColor) this.bagsMesh.instanceColor.needsUpdate = true
+    this.group.add(this.bagsMesh)
 
-    // 统一按材质提交合并静态网格（共 9 个静态批次）
+    // 统一按材质提交合并静态网格（合并 cabin + interior 后仅 9 个静态批次）
     const racks = new Mesh(mergeBufferGeometries(rackGeos), mats.luggageRack)
     const walls = new Mesh(mergeBufferGeometries(wallGeos), mats.wallUpper)
     const metals = new Mesh(mergeBufferGeometries(metalGeos), mats.metal)
@@ -606,28 +676,73 @@ export class Interior {
     this.group.add(haloMesh)
     this.colliders.push(makeAabb(1.24, 1.0, vanZMid, 0.42, 1.0, 1.5))
 
-    // ---- D. 左后：封闭式卫生间包间外壁 + 嵌入式灭火器箱 ----
+    // ---- D. 左后：可进入式卫生间包间（门关闭时内部细部网格自动 visible=false 裁剪 = 0 开销）----
     const wcZ0 = -5.96
     const wcZ1 = -8.95
     const wcZMid = (wcZ0 + wcZ1) / 2
-    const wcLen = wcZ0 - wcZ1
+    const doorZMin = -7.94
+    const doorZMax = -7.1
     wallGeos.push(
-      boxSpecToGeo({ w: 0.09, h: 2.28, d: wcLen, x: -0.62, y: 1.14, z: wcZMid, r: 0.025, aoBottom: 0.72, aoTop: 0.9 }),
+      // 过道侧隔墙分三段：门前实墙 + 门后实墙 + 门楣上方墙体（留出 0.84m × 1.98m 门洞）
+      boxSpecToGeo({ w: 0.09, h: 2.28, d: wcZ0 - doorZMax, x: -0.62, y: 1.14, z: (wcZ0 + doorZMax) / 2, aoBottom: 0.72, aoTop: 0.9 }),
+      boxSpecToGeo({ w: 0.09, h: 2.28, d: doorZMin - wcZ1, x: -0.62, y: 1.14, z: (doorZMin + wcZ1) / 2, aoBottom: 0.72, aoTop: 0.9 }),
+      boxSpecToGeo({ w: 0.09, h: 0.3, d: doorZMax - doorZMin, x: -0.62, y: 2.13, z: -7.52 }),
+      // 前后封墙
       boxSpecToGeo({ w: 1.02, h: 2.28, d: 0.09, x: -1.13, y: 1.14, z: wcZ0, aoBottom: 0.72, aoTop: 0.9 }),
       boxSpecToGeo({ w: 1.02, h: 2.28, d: 0.09, x: -1.13, y: 1.14, z: wcZ1, aoBottom: 0.72, aoTop: 0.9 }),
     )
-    woodGeos.push(boxSpecToGeo({ w: 0.024, h: 1.96, d: 0.82, x: -0.57, y: 0.99, z: -7.52, r: 0.012, aoBottom: 0.76 }))
+    // 可点击推拉门扇（沿 Z 轴平滑滑入墙体暗槽）
+    const wcDoorGeo = mergeBufferGeometries([
+      boxSpecToGeo({ w: 0.036, h: 1.96, d: 0.84, x: 0, y: 0.99, z: 0, r: 0.012, aoBottom: 0.76 }),
+      boxSpecToGeo({ w: 0.06, h: 0.032, d: 0.14, x: 0.03, y: 1.02, z: 0.3, r: 0.008 }),
+    ])
+    this.wcDoorMesh = new Mesh(wcDoorGeo, mats.wood)
+    this.wcDoorMesh.position.set(-0.6, 0, -7.52)
+    this.group.add(this.wcDoorMesh)
+
     darkGeos.push(
-      boxSpecToGeo({ w: 0.018, h: 2.0, d: 0.88, x: -0.576, y: 1.0, z: -7.52 }),
       boxSpecToGeo({ w: 0.44, h: 0.68, d: 0.04, x: -1.14, y: 0.72, z: wcZ0 + 0.04, r: 0.01 }),
     )
-    metalGeos.push(
-      boxSpecToGeo({ w: 0.05, h: 0.032, d: 0.14, x: -0.54, y: 1.02, z: -7.22, r: 0.01 }),
-      boxSpecToGeo({ w: 0.032, h: 0.12, d: 0.032, x: -0.555, y: 1.02, z: -7.17, r: 0.01 }),
-    )
     signAtlasGeos.push(
-      remapAtlasUv(new PlaneGeometry(0.3, 0.15), 2).rotateY(Math.PI / 2).translate(-0.566, 1.58, -6.78),
+      remapAtlasUv(new PlaneGeometry(0.3, 0.15), 2).rotateY(Math.PI / 2).translate(-0.566, 1.58, -6.58),
     )
+
+    // 卫生间内部细部网格（坐便器 + 小洗手盆 + 镜面 + 红色紧急呼叫按钮 + 反锁旋钮），门关时自动裁剪
+    const wcPorcelain = mergeBufferGeometries([
+      // 坐便器底座 + 座圈 + 水箱
+      cylSpecToGeo({ rt: 0.19, rb: 0.15, h: 0.42, x: -1.24, y: 0.21, z: -8.38, segs: 12 }),
+      roundedBoxGeometry(0.42, 0.06, 0.46, 0.025).translate(-1.24, 0.44, -8.36),
+      roundedBoxGeometry(0.42, 0.48, 0.18, 0.025).translate(-1.24, 0.66, -8.72),
+      // 角落小洗手盆台面
+      roundedBoxGeometry(0.36, 0.08, 0.48, 0.02).translate(-1.38, 0.82, -6.52),
+    ])
+    const wcMetal = mergeBufferGeometries([
+      // 水龙头 + 不锈钢扶手 + 冲水按钮
+      boxSpecToGeo({ w: 0.12, h: 0.03, d: 0.03, x: -1.48, y: 0.92, z: -6.52, r: 0.008 }),
+      boxSpecToGeo({ w: 0.03, h: 0.03, d: 0.62, x: -1.56, y: 0.78, z: -8.15, r: 0.008 }),
+    ])
+    const wcMirror = new Mesh(roundedBoxGeometry(0.02, 0.64, 0.44, 0.015), mats.mirror)
+    wcMirror.position.set(-1.58, 1.38, -6.52)
+    const wcSos = new Mesh(roundedBoxGeometry(0.03, 0.11, 0.09, 0.01), mats.safetyRed)
+    wcSos.position.set(-1.58, 1.05, -7.85)
+    this.wcLockMat = new MeshStandardMaterial({
+      color: 0x30ff60,
+      emissive: 0x30ff60,
+      emissiveIntensity: 0.9,
+      roughness: 0.35,
+    })
+    this.disposables.push(this.wcLockMat)
+    this.wcLockMesh = new Mesh(roundedBoxGeometry(0.04, 0.14, 0.09, 0.01), this.wcLockMat)
+    this.wcLockMesh.position.set(-0.68, 1.15, -7.02)
+    this.wcInteriorGroup.add(
+      new Mesh(wcPorcelain, mats.porcelain),
+      new Mesh(wcMetal, mats.metal),
+      wcMirror,
+      wcSos,
+      this.wcLockMesh,
+    )
+    this.wcInteriorGroup.visible = false
+    this.group.add(this.wcInteriorGroup)
 
     for (const ex of [-1.24, -1.04]) {
       redGeos.push(
@@ -636,7 +751,13 @@ export class Interior {
       )
       metalGeos.push(boxSpecToGeo({ w: 0.07, h: 0.035, d: 0.04, x: ex, y: 0.955, z: wcZ0 + 0.06, r: 0.008 }))
     }
-    this.colliders.push(makeAabb(-1.12, 1.0, wcZMid, 0.54, 1.0, wcLen / 2 + 0.05))
+    // 卫生间三面实墙碰撞（门洞处由动态 wcDoorCollider 控制）
+    this.colliders.push(
+      makeAabb(-0.62, 1.0, (wcZ0 + doorZMax) / 2, 0.06, 1.0, (wcZ0 - doorZMax) / 2),
+      makeAabb(-0.62, 1.0, (doorZMin + wcZ1) / 2, 0.06, 1.0, (doorZMin - wcZ1) / 2),
+      makeAabb(-1.13, 1.0, wcZ0, 0.52, 1.0, 0.06),
+      makeAabb(-1.13, 1.0, wcZ1, 0.52, 1.0, 0.06),
+    )
 
     const shPlane1 = new PlaneGeometry(1.05, 2.2).rotateX(-Math.PI / 2).translate(1.16, 0.003, lugZMid)
     const shPlane2 = new PlaneGeometry(0.76, 2.2).rotateX(-Math.PI / 2).translate(-1.3, 0.003, -4.7)
@@ -738,7 +859,7 @@ export class Interior {
     this.group.add(this.water)
   }
 
-  /** 窗台旅客随身生活微道具（全部并入共享材质桶 = 0 新增 Draw Call） */
+  /** 窗台及预展开小桌板旅客随身生活微道具（全部并入共享材质桶 = 0 新增 Draw Call） */
   private collectCabinMicroProps(
     metalGeos: BufferGeometry[],
     darkGeos: BufferGeometry[],
@@ -747,15 +868,22 @@ export class Interior {
     metalGeos.push(
       cylSpecToGeo({ rt: 0.032, rb: 0.03, h: 0.17, x: -1.61, y: 0.87, z: 6.1, segs: 10 }),
       cylSpecToGeo({ rt: 0.033, rb: 0.033, h: 0.15, x: 1.61, y: 0.86, z: -0.5, segs: 10 }),
+      // 第 4 排 A 座预展开小桌板上的轻薄银色笔记本电脑底座（Row 3 col 0: z = 8.15 - 3*0.96 = 5.27, 桌板面 z ≈ 4.85, y ≈ 0.90）
+      boxSpecToGeo({ w: 0.24, h: 0.011, d: 0.17, x: -1.44, y: 0.908, z: 4.85, ry: 0.06, r: 0.004 }),
     )
     darkGeos.push(
       cylSpecToGeo({ rt: 0.031, rb: 0.032, h: 0.028, x: -1.61, y: 0.965, z: 6.1, segs: 10 }),
       boxSpecToGeo({ w: 0.074, h: 0.009, d: 0.15, x: -1.605, y: 0.791, z: 2.15, ry: 0.18, r: 0.004 }),
       boxSpecToGeo({ w: 0.074, h: 0.009, d: 0.15, x: 1.605, y: 0.791, z: 3.75, ry: -0.14, r: 0.004 }),
+      // 轻薄笔记本电脑掀开屏幕（微倾 108°）
+      boxSpecToGeo({ w: 0.24, h: 0.16, d: 0.008, x: -1.44, y: 0.985, z: 4.93, rx: -0.26, ry: 0.06, r: 0.004 }),
     )
     porcelainGeos.push(
       cylSpecToGeo({ rt: 0.034, rb: 0.028, h: 0.12, x: 1.61, y: 0.845, z: 4.05, segs: 10 }),
       boxSpecToGeo({ w: 0.08, h: 0.022, d: 0.21, x: -1.605, y: 0.797, z: -2.4, ry: 0.06, r: 0.005 }),
+      // 第 8 排 F 座预展开小桌板上的咖啡杯 + 高铁车票卡片（Row 7 col 4: z = 8.15 - 7*0.96 = 1.43, 桌板面 z ≈ 1.01, y ≈ 0.90）
+      cylSpecToGeo({ rt: 0.036, rb: 0.028, h: 0.095, x: 1.45, y: 0.948, z: 1.04, segs: 10 }),
+      boxSpecToGeo({ w: 0.085, h: 0.004, d: 0.054, x: 1.31, y: 0.906, z: 0.99, ry: -0.18 }),
     )
   }
 
@@ -779,6 +907,31 @@ export class Interior {
       return '正在接开水，小心高温烫伤'
     }
     return '已取走热茶杯'
+  }
+
+  toggleLuggageSlot(index: number): string {
+    const slot = this.luggageSlots[index]
+    if (!slot) return ''
+    if (!slot.machine.toggle()) return '行李正在移动中，请稍候'
+    return slot.machine.state === 'stowing' ? `正在将行李箱托举放上：${slot.label}` : `正在取下行李箱：${slot.label}`
+  }
+
+  toggleWcDoor(): string {
+    const opened = this.wcDoor.toggleDoor()
+    return opened ? '卫生间门已推开，可步入查看' : '卫生间门已关闭'
+  }
+
+  toggleWcLock(): string {
+    const locked = this.wcDoor.toggleLock()
+    return locked ? '卫生间已反锁 · 客室 LED 屏已切换「卫生间：有人」' : '卫生间已解锁 · 恢复「无人」状态'
+  }
+
+  setOnWcPassableChange(cb: (passable: boolean) => void): void {
+    this.onWcPassableChange = cb
+  }
+
+  get isWcOccupied(): boolean {
+    return this.wcDoor.locked
   }
 
   update(dt: number): boolean {
@@ -808,6 +961,51 @@ export class Interior {
       }
       this.dirtyCurtains.clear()
       this.curtainMesh.instanceMatrix.needsUpdate = true
+    }
+
+    // ---- 行李架放/取行李箱弧线动画 ----
+    let bagsDirty = false
+    for (const slot of this.luggageSlots) {
+      if (slot.machine.update(dt)) {
+        animating = true
+        bagsDirty = true
+        const p = slot.machine.progress
+        const ease = p * p * (3 - 2 * p)
+        // 从过道低位 (x=side*0.55, y=1.18) 弧线托举至行李架槽位 (x=side*1.32, y=2.01)
+        const bx = slot.side * (0.55 + ease * 0.77)
+        const by = 1.18 + ease * 0.83 + Math.sin(ease * Math.PI) * 0.14
+        const s = Math.max(0.001, Math.min(1, p * 2.2))
+        this.quatTmp.setFromAxisAngle(AXIS_Y, 0.05 * slot.side)
+        this.mTmp.compose(
+          this.posTmp.set(bx, by, slot.z),
+          this.quatTmp,
+          this.scaleTmp.set(0.35 * s, 0.21 * s, 0.48 * s),
+        )
+        this.bagsMesh.setMatrixAt(slot.bagInstanceId, this.mTmp)
+      }
+    }
+    if (bagsDirty) {
+      this.bagsMesh.instanceMatrix.needsUpdate = true
+    }
+
+    // ---- 卫生间推拉门、反锁灯与门关内部裁剪 ----
+    if (this.wcDoor.update(dt)) {
+      animating = true
+      const e = 1 - (1 - this.wcDoor.openness) * (1 - this.wcDoor.openness)
+      this.wcDoorMesh.position.z = -7.52 - e * 0.78
+    }
+    this.wcInteriorGroup.visible = this.wcDoor.isInteriorVisible
+    if (this.wcDoor.locked) {
+      this.wcLockMat.color.setHex(0xff3b30)
+      this.wcLockMat.emissive.setHex(0xff3b30)
+    } else {
+      this.wcLockMat.color.setHex(0x30ff60)
+      this.wcLockMat.emissive.setHex(0x30ff60)
+    }
+    const wcPassable = this.wcDoor.isPassable
+    if (wcPassable !== this.lastWcPassable) {
+      this.lastWcPassable = wcPassable
+      this.onWcPassableChange?.(wcPassable)
     }
 
     const boilerBefore = this.boiler.state
@@ -884,6 +1082,18 @@ export class Interior {
 
   get boilerMeshRef(): Mesh {
     return this.boilerBody
+  }
+
+  get luggageSlotMeshRef(): InstancedMesh {
+    return this.luggageSlotMesh
+  }
+
+  get wcDoorMeshRef(): Mesh {
+    return this.wcDoorMesh
+  }
+
+  get wcLockMeshRef(): Mesh {
+    return this.wcLockMesh
   }
 
   dispose(): void {

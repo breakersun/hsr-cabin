@@ -43,6 +43,7 @@ import { mergeBufferGeometries, roundedBoxGeometry } from './geo'
 export type TunnelPhase = 'idle' | 'entering' | 'inside' | 'exiting'
 export type BiomeId = 'waterTown' | 'riverBridge' | 'hillsTunnel' | 'windPlains' | 'metroCity'
 export type JourneyPhase = 'cruising' | 'approaching' | 'stopped' | 'departing'
+export type WeatherMode = 'clear' | 'cloudy' | 'rain'
 
 export const BIOME_ORDER: readonly BiomeId[] = [
   'waterTown',
@@ -60,7 +61,23 @@ export const BIOME_LABELS: Record<BiomeId, string> = {
   metroCity: '现代都市',
 }
 
-const STATIONS = ['江南新城', '云梦泽北', '翠微山南', '金穗原西', '星海枢纽']
+export const WEATHER_LABELS: Record<WeatherMode, string> = {
+  clear: '晴朗',
+  cloudy: '多云',
+  rain: '小雨',
+}
+
+/** 完整线路站点序列（始发站 + 5 站，每段区间对应一种典型地貌） */
+export const ROUTE_STATIONS: readonly string[] = [
+  '始发站',
+  '江南新城',
+  '云梦泽北',
+  '翠微山南',
+  '金穗原西',
+  '星海枢纽',
+]
+
+const STATIONS = ROUTE_STATIONS.slice(1)
 
 const CRUISE_KMH = 350
 const KMH_TO_MS = 1 / 3.6
@@ -73,6 +90,26 @@ const PIER_SPAN = PIER_PER_SIDE * PIER_SPACING
 const PROP_SPAN = 460
 const AXIS_Y = new Vector3(0, 1, 0)
 const AXIS_Z = new Vector3(0, 0, 1)
+
+/**
+ * 纯函数：判断对象池槽位是否已从车尾绕回车头前方，仅在绕回时刷新其所属地貌（消除瞬切突变）。
+ */
+export function advanceSlotBiome(
+  slot: { zBase: number; slotBiome: BiomeId; lastCycle: number },
+  scrollDist: number,
+  span: number,
+  targetBiome: BiomeId,
+): boolean {
+  const cycle = Math.floor((scrollDist - slot.zBase) / span)
+  if (cycle !== slot.lastCycle) {
+    slot.lastCycle = cycle
+    if (slot.slotBiome !== targetBiome) {
+      slot.slotBiome = targetBiome
+      return true
+    }
+  }
+  return false
+}
 
 function tex(canvas: HTMLCanvasElement, repeatX: number, repeatY = 1): CanvasTexture {
   const t = new CanvasTexture(canvas)
@@ -364,6 +401,8 @@ interface PropSlot {
   distX: number
   zBase: number
   seed: number
+  slotBiome: BiomeId
+  lastCycle: number
 }
 
 export class WindowWorld {
@@ -375,12 +414,17 @@ export class WindowWorld {
   journeyPhase: JourneyPhase = 'cruising'
   currentBiome: BiomeId = 'waterTown'
   biomeMode: BiomeId | 'auto' = 'auto'
+  /** 天气模式（晴 / 多云 / 小雨）及平滑过渡权重 0..1 */
+  weatherMode: WeatherMode = 'clear'
+  rainAmount = 0
+  cloudAmount = 0
   /** 对向高铁会车瞬态脉冲 0..1（驱动车体微震与呼啸音效） */
   passingTrainPulse = 0
   /** 到站提示单帧脉冲（供音效合成“叮咚”报站音） */
   stationChimePulse = false
 
   private stationIdx = 0
+  private legDurationSec = 78
   private journeyTimer = 78 // 巡航约 78s 后首次进站体验，之后每 95s 一站
   private biomeTimer = 34 // 每 ~34s 平滑轮换一种中国地形地貌
   private meetTimer = 26 // 首次对向会车倒计时
@@ -410,6 +454,8 @@ export class WindowWorld {
   private terrainMat: MeshBasicMaterial
   private waterMat: MeshBasicMaterial
   private waterMesh: Mesh
+  private waterShimmerMat: MeshBasicMaterial
+  private waterShimmerMesh: Mesh
   private trackMat: MeshBasicMaterial
   private viaductMat: MeshStandardMaterial
   private mountainMat: MeshBasicMaterial
@@ -428,6 +474,10 @@ export class WindowWorld {
   private treeMesh: InstancedMesh
   private windTowerMesh: InstancedMesh
   private windRotorMesh: InstancedMesh
+  private pylonTowerMesh: InstancedMesh
+  private overpassMesh: InstancedMesh
+  private overpassLightsMat: MeshBasicMaterial
+  private overpassLightsMesh: InstancedMesh
 
   private tubeMesh: Mesh
   private portalMesh: Mesh
@@ -443,6 +493,8 @@ export class WindowWorld {
   private propSlots: PropSlot[] = []
   private treeSlots: PropSlot[] = []
   private windSlots: PropSlot[] = []
+  private pylonSlots: PropSlot[] = []
+  private propColorsDirty = true
 
   private mTmp = new Matrix4()
   private mRotor = new Matrix4()
@@ -455,8 +507,8 @@ export class WindowWorld {
   private disposables: { dispose(): void }[] = []
 
   constructor(textureScale: number, public layers: 1 | 2 | 3) {
-    // ---- 1. 24h 动态大气天空穹顶 ----
-    const { c: sc, ctx: sctx } = canvas2d(64, 128)
+    // ---- 1. 24h 动态大气天空穹顶（含太阳/月亮柔和光晕）----
+    const { c: sc, ctx: sctx } = canvas2d(128, 128)
     this.skyCanvas = sc
     this.skyCtx = sctx
     this.skyTex = new CanvasTexture(sc)
@@ -471,22 +523,22 @@ export class WindowWorld {
     dome.position.y = 32
     this.group.add(dome)
 
-    // ---- 2. 双线高架箱梁护栏 + 邻线无砟轨道板 + 连续钢轨（闭合近景视角）----
+    // ---- 2. 双线高架箱梁护栏 + 本线/邻线无砟轨道板 + 连续钢轨（兼容司机室正前方双轨高速视野）----
     const trackTex = trackbedTexture(textureScale)
     this.disposables.push(trackTex)
     this.trackMat = new MeshBasicMaterial({ map: trackTex })
     this.disposables.push(this.trackMat)
-    // 左侧并行二线高铁无砟轨道面（x = -4.15）与本线外沿路肩
+    // 左侧并行二线高铁无砟轨道面（x = -4.15）+ 本线无砟轨道面（x = 0，司机室正前方可见）
     const trackSlabGeo = mergeBufferGeometries([
       new PlaneGeometry(3.6, 460).rotateX(-Math.PI / 2).translate(-4.15, -0.88, 0),
-      new PlaneGeometry(1.1, 460).rotateX(-Math.PI / 2).translate(2.05, -0.88, 0),
+      new PlaneGeometry(3.6, 460).rotateX(-Math.PI / 2).translate(0.4, -0.88, 0),
     ])
     this.group.add(new Mesh(trackSlabGeo, this.trackMat))
 
     this.viaductMat = new MeshStandardMaterial({ color: 0x97999c, roughness: 0.78, metalness: 0.12 })
     this.disposables.push(this.viaductMat)
     const viaductGeo = mergeBufferGeometries([
-      // 右侧低矮桥面侧缘挡坎（顶高 y = -0.52，远低于窗台 0.78，绝不挡景，仅贴窗极低头可见桥面边缘）
+      // 右侧低矮桥面侧缘挡坎（顶高 y = -0.52，远低于窗台 0.78，绝不挡景）
       new BoxGeometry(0.22, 0.42, 460).translate(2.75, -0.73, 0),
       // 左侧双线外缘低矮挡坎（x = -6.35，顶高 y = -0.52）
       new BoxGeometry(0.24, 0.42, 460).translate(-6.35, -0.73, 0),
@@ -495,16 +547,18 @@ export class WindowWorld {
     ])
     this.group.add(new Mesh(viaductGeo, this.viaductMat))
 
-    // 邻线双根亮银无缝长钢轨（x = -3.43 与 -4.87）
+    // 邻线 + 本线共 4 根亮银无缝长钢轨（司机室正前方直视双轨呼啸延伸）
     const railMat = new MeshStandardMaterial({ color: 0xc8d0d8, roughness: 0.25, metalness: 0.9 })
     this.disposables.push(railMat)
     const railGeo = mergeBufferGeometries([
       new BoxGeometry(0.08, 0.12, 460).translate(-3.43, -0.81, 0),
       new BoxGeometry(0.08, 0.12, 460).translate(-4.87, -0.81, 0),
+      new BoxGeometry(0.08, 0.12, 460).translate(-0.72, -0.81, 0),
+      new BoxGeometry(0.08, 0.12, 460).translate(0.72, -0.81, 0),
     ])
     this.group.add(new Mesh(railGeo, railMat))
 
-    // ---- 3. 连续闭合大地平面 + 宽阔江河水面（彻底杜绝车窗低头看穿虚空！）----
+    // ---- 3. 连续闭合大地平面 + 宽阔江河水面 + 日落/夜色水面波光反光带 ----
     const terrTex = richTerrainTexture(textureScale)
     this.disposables.push(terrTex)
     this.terrainMat = new MeshBasicMaterial({ map: terrTex })
@@ -531,6 +585,23 @@ export class WindowWorld {
     const waterGeo = new PlaneGeometry(355, 560).rotateX(-Math.PI / 2).translate(0, -5.2, 0)
     this.waterMesh = new Mesh(waterGeo, this.waterMat)
     this.group.add(this.waterMesh)
+
+    // 水面日落金色/夜晚银色波光反射带（叠加混合，仅在有水面且非强阴雨时可见）
+    this.waterShimmerMat = new MeshBasicMaterial({
+      color: 0xffb868,
+      transparent: true,
+      opacity: 0,
+      blending: AdditiveBlending,
+      depthWrite: false,
+    })
+    this.disposables.push(this.waterShimmerMat)
+    const shimmerGeo = mergeBufferGeometries([
+      new PlaneGeometry(130, 34).rotateX(-Math.PI / 2).translate(78, -5.05, 0),
+      new PlaneGeometry(130, 34).rotateX(-Math.PI / 2).translate(-78, -5.05, 0),
+    ])
+    this.waterShimmerMesh = new Mesh(shimmerGeo, this.waterShimmerMat)
+    this.waterShimmerMesh.visible = false
+    this.group.add(this.waterShimmerMesh)
 
     // ---- 4. 远景多层大气山脉 + 中近景 3D 立体起伏翠微丘陵 ----
     const mtnTex = mountainsTexture(textureScale)
@@ -573,7 +644,7 @@ export class WindowWorld {
     this.townMesh = new Mesh(townGeo, this.townMat)
     this.group.add(this.townMesh)
 
-    // ---- 5. 完整接触网 H 型钢柱 + 三角斜撑腕臂 + 绝缘子 + 贯通承力索/接触线 ----
+    // ---- 5. 完整接触网 H 型钢柱 + 三角斜撑腕臂 + 绝缘子 + 铁路公里标牌 + 贯通承力索/接触线 ----
     const mastGeo = mergeBufferGeometries([
       new BoxGeometry(0.18, 7.6, 0.22).translate(0, 3.0, 0), // H 型主立柱
       new BoxGeometry(2.85, 0.08, 0.08).translate(-1.42, 5.15, 0), // 平腕臂
@@ -581,6 +652,7 @@ export class WindowWorld {
       new CylinderGeometry(0.08, 0.08, 0.36, 8).rotateZ(Math.PI / 2).translate(-0.32, 5.15, 0), // 棒式绝缘子
       new CylinderGeometry(0.08, 0.08, 0.36, 8).rotateZ(Math.PI / 2).translate(-0.32, 6.02, 0),
       new BoxGeometry(0.05, 0.72, 0.05).translate(-2.45, 4.78, 0), // 定位吊弦杆
+      new BoxGeometry(0.06, 0.42, 0.32).translate(-0.14, 1.55, 0), // 沿线白蓝公里/百米标牌（0 新增 Draw Call）
     ])
     const poleMat = new MeshStandardMaterial({ color: 0x626870, roughness: 0.55, metalness: 0.45 })
     this.disposables.push(poleMat)
@@ -656,7 +728,7 @@ export class WindowWorld {
     this.barrierMesh.visible = false
     this.group.add(this.barrierMesh)
 
-    // ---- 9. 多地貌复用 3D 建筑/民居/江轮对象池 & 林木对象池 & 旋转风电机组 ----
+    // ---- 9. 多地貌复用 3D 建筑/民居/白色大棚/江轮对象池 & 林木对象池 & 旋转风电机组 ----
     const bldgCount = 44
     for (let i = 0; i < bldgCount; i++) {
       this.propSlots.push({
@@ -664,9 +736,11 @@ export class WindowWorld {
         distX: 22 + ((i * 19) % 78),
         zBase: (i / bldgCount) * PROP_SPAN,
         seed: i,
+        slotBiome: this.currentBiome,
+        lastCycle: Math.floor(-((i / bldgCount) * PROP_SPAN) / PROP_SPAN),
       })
     }
-    // 坡屋顶+方体组合几何：矮缩放=白墙黛瓦江南民居；扁长缩放=江面货轮；高耸缩放=现代写字楼
+    // 坡屋顶+方体组合几何：矮缩放=白墙黛瓦江南民居；宽白矮=白色蔬菜大棚；扁长=江面货轮；高耸=现代写字楼
     const bldgGeo = mergeBufferGeometries([
       new BoxGeometry(1, 1, 1).translate(0, 0.5, 0),
       new ConeGeometry(0.76, 0.28, 4).rotateY(Math.PI / 4).translate(0, 1.14, 0),
@@ -685,6 +759,8 @@ export class WindowWorld {
         distX: 15 + ((i * 23) % 64),
         zBase: (i / treeCount) * PROP_SPAN,
         seed: i,
+        slotBiome: this.currentBiome,
+        lastCycle: Math.floor(-((i / treeCount) * PROP_SPAN) / PROP_SPAN),
       })
     }
     const treeGeo = mergeBufferGeometries([
@@ -712,6 +788,8 @@ export class WindowWorld {
         distX: 36 + ((i * 29) % 85),
         zBase: (i / windCount) * PROP_SPAN,
         seed: i,
+        slotBiome: this.currentBiome,
+        lastCycle: 0,
       })
     }
     const windMat = new MeshStandardMaterial({ color: 0xf0f3f7, roughness: 0.42, metalness: 0.2 })
@@ -733,7 +811,77 @@ export class WindowWorld {
     this.windRotorMesh.frustumCulled = false
     this.group.add(this.windTowerMesh, this.windRotorMesh)
 
-    // ---- 10. 现代高铁枢纽站台 + 流线型白色鸥翼雨棚 + 站名牌 ----
+    // ---- 9b. 中国高铁沿线特征：远景高压输电铁塔 + 跨线公路立交桥（含夜间移动车灯流）----
+    const pylonCount = 10
+    for (let i = 0; i < pylonCount; i++) {
+      this.pylonSlots.push({
+        side: i % 2 === 0 ? 1 : -1,
+        distX: 52 + ((i * 23) % 58),
+        zBase: (i / pylonCount) * PROP_SPAN,
+        seed: i,
+        slotBiome: this.currentBiome,
+        lastCycle: 0,
+      })
+    }
+    const hvTowerGeo = mergeBufferGeometries([
+      new CylinderGeometry(0.35, 1.8, 28, 4).rotateY(Math.PI / 4).translate(0, 14, 0), // 塔身
+      new BoxGeometry(11.5, 0.45, 0.55).translate(0, 22, 0), // 下横担
+      new BoxGeometry(8.5, 0.42, 0.5).translate(0, 26.2, 0), // 上横担
+      new ConeGeometry(1.1, 3.2, 4).rotateY(Math.PI / 4).translate(0, 29.6, 0), // 避雷针尖
+    ])
+    const hvTowerMat = new MeshStandardMaterial({ color: 0x707882, roughness: 0.65, metalness: 0.35 })
+    this.disposables.push(hvTowerMat)
+    this.pylonTowerMesh = new InstancedMesh(hvTowerGeo, hvTowerMat, pylonCount)
+    this.pylonTowerMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.pylonTowerMesh.frustumCulled = false
+    this.group.add(this.pylonTowerMesh)
+
+    // 跨线公路立交桥（横跨双线铁路上方 y ≈ 8.2m，绝不与接触网干涉）
+    const overpassGeo = mergeBufferGeometries([
+      new BoxGeometry(88, 1.25, 9.5).translate(-2, 8.6, 0), // 公路主桥面箱梁
+      new BoxGeometry(88, 0.65, 0.25).translate(-2, 9.5, 4.6), // 护栏
+      new BoxGeometry(88, 0.65, 0.25).translate(-2, 9.5, -4.6),
+      new BoxGeometry(1.6, 15, 1.8).translate(11, 0.8, 0), // 右桥墩
+      new BoxGeometry(1.6, 15, 1.8).translate(-15, 0.8, 0), // 左桥墩
+    ])
+    const overpassMat = new MeshStandardMaterial({ color: 0x8e939a, roughness: 0.82 })
+    this.disposables.push(overpassMat)
+    this.overpassMesh = new InstancedMesh(overpassGeo, overpassMat, 2)
+    this.overpassMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.overpassMesh.frustumCulled = false
+    this.group.add(this.overpassMesh)
+
+    // 立交桥夜间移动红白车灯流贴图（仅夜间可见）
+    const { c: tc, ctx: tctx } = canvas2d(256, 16)
+    tctx.fillStyle = '#000000'
+    tctx.fillRect(0, 0, 256, 16)
+    for (let x = 0; x < 256; x += 28) {
+      tctx.fillStyle = '#fff3cc'
+      tctx.fillRect(x, 3, 7, 3)
+      tctx.fillStyle = '#ff3b30'
+      tctx.fillRect((x + 14) % 256, 10, 7, 3)
+    }
+    const trafficTex = tex(tc, 3, 1)
+    this.disposables.push(trafficTex)
+    this.overpassLightsMat = new MeshBasicMaterial({
+      map: trafficTex,
+      transparent: true,
+      opacity: 0,
+      blending: AdditiveBlending,
+      depthWrite: false,
+    })
+    this.disposables.push(this.overpassLightsMat)
+    const ovLightGeo = mergeBufferGeometries([
+      new PlaneGeometry(86, 0.7).translate(-2, 9.65, 4.82),
+      new PlaneGeometry(86, 0.7).rotateY(Math.PI).translate(-2, 9.65, -4.82),
+    ])
+    this.overpassLightsMesh = new InstancedMesh(ovLightGeo, this.overpassLightsMat, 2)
+    this.overpassLightsMesh.instanceMatrix.setUsage(DynamicDrawUsage)
+    this.overpassLightsMesh.frustumCulled = false
+    this.overpassLightsMesh.visible = false
+    this.group.add(this.overpassLightsMesh)
+
+    // ---- 10. 现代高铁枢纽站台 + 流线型白色鸥翼雨棚 + 站名牌 + 候车乘客与引导屏 ----
     this.stationSignTex = stationSignTexture(STATIONS[0]!)
     this.stationSignMat = new MeshBasicMaterial({ map: this.stationSignTex })
     this.disposables.push(this.stationSignTex, this.stationSignMat)
@@ -812,7 +960,7 @@ export class WindowWorld {
     return mergeBufferGeometries(parts)
   }
 
-  /** 构建现代高铁枢纽站台与流线型白色鸥翼雨棚 */
+  /** 构建现代高铁枢纽站台、流线型鸥翼雨棚、候车乘客剪影与电子车次引导屏 */
   private buildStationPlatform(): void {
     const deckTex = platformDeckTexture()
     const deckMat = new MeshStandardMaterial({ map: deckTex, roughness: 0.72 })
@@ -857,6 +1005,59 @@ export class WindowWorld {
       new Mesh(mergeBufferGeometries(lampParts), lightMat),
       new Mesh(mergeBufferGeometries(signParts), this.stationSignMat),
     )
+
+    // 站台候车乘客低面数剪影（仅进站停靠时可见 = 巡航期 0 Draw Call）
+    const personGeo = mergeBufferGeometries([
+      new CylinderGeometry(0.16, 0.14, 0.82, 6).translate(0, 0.41, 0), // 下肢
+      new CylinderGeometry(0.2, 0.17, 0.62, 6).translate(0, 1.12, 0), // 躯干
+      new CylinderGeometry(0.11, 0.11, 0.24, 6).translate(0, 1.56, 0), // 头部
+    ])
+    const personMat = new MeshStandardMaterial({ roughness: 0.85, metalness: 0.05 })
+    this.disposables.push(personMat)
+    const pCount = 28
+    const passengers = new InstancedMesh(personGeo, personMat, pCount)
+    const pColors = [0x2b3a4a, 0x4a5568, 0x3b4d3e, 0x5c3e32, 0x6b7280, 0x293548]
+    const q = new Quaternion()
+    const m = new Matrix4()
+    for (let i = 0; i < pCount; i++) {
+      const side = i % 2 === 0 ? 1 : -1
+      const px = side === 1 ? 3.8 + (i % 4) * 0.65 : -7.8 - (i % 4) * 0.65
+      const pz = -95 + i * 7.2 + ((i * 13) % 5)
+      const hScale = 0.92 + (i % 4) * 0.06
+      q.setFromAxisAngle(AXIS_Y, side === 1 ? -Math.PI / 2 : Math.PI / 2)
+      m.compose(this.posTmp.set(px, 0.32, pz), q, this.scaleTmp.set(1, hScale, 1))
+      passengers.setMatrixAt(i, m)
+      passengers.setColorAt(i, this.tmpColor.setHex(pColors[i % pColors.length]!))
+    }
+    passengers.instanceMatrix.needsUpdate = true
+    if (passengers.instanceColor) passengers.instanceColor.needsUpdate = true
+    this.stationGroup.add(passengers)
+
+    // 悬吊电子车次引导屏（每 60m 一块）
+    const { c: gc, ctx: gctx } = canvas2d(256, 64)
+    gctx.fillStyle = '#0a1220'
+    gctx.fillRect(0, 0, 256, 64)
+    gctx.strokeStyle = '#3b82f6'
+    gctx.lineWidth = 3
+    gctx.strokeRect(2, 2, 252, 60)
+    gctx.fillStyle = '#38bdf8'
+    gctx.font = 'bold 20px system-ui, "PingFang SC", sans-serif'
+    gctx.fillText('G102 次  开往 星海枢纽', 14, 28)
+    gctx.fillStyle = '#fbbf24'
+    gctx.font = '16px system-ui, "PingFang SC", sans-serif'
+    gctx.fillText('05车厢  请有序乘降', 14, 52)
+    const guideTex = new CanvasTexture(gc)
+    guideTex.colorSpace = SRGBColorSpace
+    const guideMat = new MeshBasicMaterial({ map: guideTex })
+    this.disposables.push(guideTex, guideMat)
+    const guideParts: BufferGeometry[] = []
+    for (const gz of [-60, 0, 60]) {
+      guideParts.push(
+        new BoxGeometry(0.12, 0.52, 2.2).translate(4.2, 3.65, gz),
+        new BoxGeometry(0.12, 0.52, 2.2).translate(-8.2, 3.65, gz),
+      )
+    }
+    this.stationGroup.add(new Mesh(mergeBufferGeometries(guideParts), guideMat))
   }
 
   /** 构建邻线（x = -4.15）对向高速会车动车组模型（64m 流线型编组） */
@@ -883,11 +1084,33 @@ export class WindowWorld {
   }
 
   get currentStation(): string {
-    return STATIONS[this.stationIdx % STATIONS.length] ?? '江南新城'
+    return ROUTE_STATIONS[this.stationIdx % ROUTE_STATIONS.length] ?? '始发站'
   }
 
   get nextStation(): string {
-    return STATIONS[(this.stationIdx + 1) % STATIONS.length] ?? '云梦泽北'
+    return STATIONS[this.stationIdx % STATIONS.length] ?? '江南新城'
+  }
+
+  /** 当前所处区间索引 0..4（对应 5 段地貌与 6 座车站） */
+  get routeLegIndex(): number {
+    return this.stationIdx % STATIONS.length
+  }
+
+  /** 本趟完整线路进度 0..1（供 HUD 微缩线路图展示） */
+  get routeProgress(): number {
+    const leg = this.routeLegIndex
+    const legSpan = Math.max(1, this.legDurationSec)
+    let inLeg: number
+    if (this.journeyPhase === 'cruising') {
+      inLeg = Math.max(0, Math.min(0.85, 1 - this.journeyTimer / legSpan))
+    } else if (this.journeyPhase === 'approaching') {
+      inLeg = 0.85 + Math.max(0, Math.min(0.15, (1 - this.stationZ / 340) * 0.15))
+    } else if (this.journeyPhase === 'stopped') {
+      inLeg = 1
+    } else {
+      inLeg = 0.04
+    }
+    return Math.max(0, Math.min(1, (leg + inLeg) / STATIONS.length))
   }
 
   get biomeLabel(): string {
@@ -896,12 +1119,22 @@ export class WindowWorld {
     return BIOME_LABELS[this.currentBiome]
   }
 
-  /** 画质档变化时调整远中景层可见度：中档（主流安卓）保留完整远山、夜景与地貌主体；低档仅裁减 3D 密集散景。 */
+  /** 画质档变化时按档位分级实例化数量（Phase D1：mid 档减半远景实例数，low 档关闭 3D 散景）。 */
   setLayers(n: 1 | 2 | 3): void {
     this.layers = n
     this.hillsMesh.visible = n >= 2
     this.buildingMesh.visible = n >= 2
     this.treeMesh.visible = n >= 2
+    this.pylonTowerMesh.visible = n >= 2
+    this.overpassMesh.visible = n >= 2
+
+    this.buildingMesh.count = n === 1 ? 0 : n === 2 ? 24 : this.propSlots.length
+    this.treeMesh.count = n === 1 ? 0 : n === 2 ? 30 : this.treeSlots.length
+    const windCount = n === 1 ? 0 : n === 2 ? 10 : this.windSlots.length
+    this.windTowerMesh.count = windCount
+    this.windRotorMesh.count = windCount
+    this.pylonTowerMesh.count = n >= 3 ? this.pylonSlots.length : 0
+    this.pylonTowerMesh.visible = n >= 3
   }
 
   /** 手动选择窗外地貌或恢复自动巡礼。 */
@@ -911,6 +1144,11 @@ export class WindowWorld {
       this.currentBiome = mode
       this.biomeTimer = 40
     }
+  }
+
+  /** 切换窗外天气（晴朗 / 多云 / 小雨）。 */
+  setWeather(mode: WeatherMode): void {
+    this.weatherMode = mode
   }
 
   /** 立即触发前方进站停靠流程（菜单快捷体验或旅程循环自动调用）。 */
@@ -929,22 +1167,35 @@ export class WindowWorld {
     this.stationSignTex = nextTex
   }
 
-  /** 按 24h 天空通道重绘轻量大气渐变 + 霞光云带 + 夜间星点（仅色彩变化超阈值时触发）。 */
+  /** 按 24h 天空通道 + 天气状态重绘大气渐变、太阳/月亮光盘、云层与星点（仅变化超阈值时触发）。 */
   private updateSkyCanvas(ch: DayNightChannels, tunnelAmt: number): void {
     const dim = 1 - tunnelAmt * 0.95
+    const cloudQ = Math.round(this.cloudAmount * 10)
+    const rainQ = Math.round(this.rainAmount * 10)
+    const sunElevQ = Math.round(ch.sunElevation * 16)
+    const sunAzQ = Math.round(ch.sunAzimuth * 12)
     const key =
       `${Math.round(ch.skyTop[0] * 40)},${Math.round(ch.skyTop[1] * 40)},${Math.round(ch.skyTop[2] * 40)}|` +
       `${Math.round(ch.skyHorizon[0] * 40)},${Math.round(ch.skyHorizon[1] * 40)},${Math.round(ch.skyHorizon[2] * 40)}|` +
-      `${Math.round(dim * 30)}|${Math.round(ch.stars * 10)}`
+      `${Math.round(dim * 30)}|${Math.round(ch.stars * 10)}|${cloudQ}|${rainQ}|${sunElevQ}|${sunAzQ}`
     if (key === this.lastSkyKey) return
     this.lastSkyKey = key
 
     const ctx = this.skyCtx
     const w = this.skyCanvas.width
     const h = this.skyCanvas.height
-    const top: RgbTuple = [ch.skyTop[0] * dim, ch.skyTop[1] * dim, ch.skyTop[2] * dim]
-    const mid: RgbTuple = [ch.skyMid[0] * dim, ch.skyMid[1] * dim, ch.skyMid[2] * dim]
-    const hor: RgbTuple = [ch.skyHorizon[0] * dim, ch.skyHorizon[1] * dim, ch.skyHorizon[2] * dim]
+
+    // 阴天/小雨向柔和灰青色调偏移
+    const overcast = Math.min(1, this.cloudAmount * 0.65 + this.rainAmount * 0.45)
+    const tintSky = (rgb: RgbTuple, grayR: number, grayG: number, grayB: number): RgbTuple => [
+      (rgb[0] * (1 - overcast * 0.58) + grayR * overcast * 0.58) * dim,
+      (rgb[1] * (1 - overcast * 0.52) + grayG * overcast * 0.52) * dim,
+      (rgb[2] * (1 - overcast * 0.45) + grayB * overcast * 0.45) * dim,
+    ]
+    const baseLum = Math.max(0.08, 0.55 * (1 - ch.stars * 0.8))
+    const top = tintSky(ch.skyTop, baseLum * 0.72, baseLum * 0.8, baseLum * 0.88)
+    const mid = tintSky(ch.skyMid, baseLum * 0.86, baseLum * 0.92, baseLum * 0.98)
+    const hor = tintSky(ch.skyHorizon, baseLum * 0.95, baseLum * 1.0, baseLum * 1.04)
 
     const g = ctx.createLinearGradient(0, 0, 0, h)
     g.addColorStop(0, rgbCss(top))
@@ -954,31 +1205,62 @@ export class WindowWorld {
     ctx.fillStyle = g
     ctx.fillRect(0, 0, w, h)
 
-    // 柔和层云/晚霞流云（受地平线霞光染色：夕阳呈火烧金橙色，正午呈洁白轻云）
+    // 太阳 / 月亮柔和光晕圆盘（晴天与轻云时可见，受 sunElevation 与 sunAzimuth 驱动）
+    if (dim > 0.25 && overcast < 0.78) {
+      const clearVis = (1 - overcast * 1.15) * dim
+      if (ch.sun > 0.08 && ch.sunElevation > -0.05) {
+        const sunX = (((ch.sunAzimuth / (Math.PI * 2)) % 1) + 1.25) % 1 * w
+        const sunY = h * Math.max(0.14, Math.min(0.76, 0.78 - ch.sunElevation * 0.62))
+        const r = h * (0.11 + (1 - Math.min(1, ch.sunElevation)) * 0.08)
+        const sg = ctx.createRadialGradient(sunX, sunY, 1, sunX, sunY, r)
+        sg.addColorStop(0, rgbCss([1, Math.min(1, ch.sunColor[1] + 0.12), Math.min(1, ch.sunColor[2] + 0.1)], 0.92 * clearVis))
+        sg.addColorStop(0.35, rgbCss(ch.sunColor, 0.48 * clearVis))
+        sg.addColorStop(1, rgbCss(ch.sunColor, 0))
+        ctx.fillStyle = sg
+        ctx.fillRect(sunX - r, sunY - r, r * 2, r * 2)
+      } else if (ch.stars > 0.3) {
+        const moonX = w * 0.72
+        const moonY = h * 0.28
+        const r = h * 0.09
+        const mg = ctx.createRadialGradient(moonX, moonY, 1, moonX, moonY, r)
+        mg.addColorStop(0, `rgba(235, 245, 255, ${(0.9 * ch.stars * clearVis).toFixed(2)})`)
+        mg.addColorStop(0.32, `rgba(180, 210, 245, ${(0.35 * ch.stars * clearVis).toFixed(2)})`)
+        mg.addColorStop(1, 'rgba(180, 210, 245, 0)')
+        ctx.fillStyle = mg
+        ctx.fillRect(moonX - r, moonY - r, r * 2, r * 2)
+      }
+    }
+
+    // 柔和层云/晚霞流云（多云/小雨时云量与厚度增加）
     if (dim > 0.15) {
-      const cloudAlpha = Math.max(0.06, Math.min(0.42, (1 - ch.stars * 0.85) * 0.36))
+      const cloudAlpha = Math.max(
+        0.06,
+        Math.min(0.62, (1 - ch.stars * 0.82) * (0.32 + this.cloudAmount * 0.3)),
+      )
       const cloudCol: RgbTuple = [
-        Math.min(1, hor[0] * 1.12 + 0.08 * dim),
-        Math.min(1, hor[1] * 1.06 + 0.08 * dim),
-        Math.min(1, hor[2] * 1.04 + 0.08 * dim),
+        Math.min(1, hor[0] * 1.1 + 0.06 * dim),
+        Math.min(1, hor[1] * 1.06 + 0.06 * dim),
+        Math.min(1, hor[2] * 1.05 + 0.06 * dim),
       ]
       ctx.fillStyle = rgbCss(cloudCol, cloudAlpha)
-      for (let i = 0; i < 14; i++) {
-        const cx = ((i * 19) % w) - 8
-        const cy = h * (0.34 + (i % 5) * 0.085)
-        const cw = 14 + (i % 4) * 8
-        const ch2 = 2.5 + (i % 3) * 1.5
+      const cloudCount = 14 + Math.round(this.cloudAmount * 14)
+      for (let i = 0; i < cloudCount; i++) {
+        const cx = ((i * 29) % w) - 10
+        const cy = h * (0.28 + (i % 6) * 0.082)
+        const cw = 22 + (i % 4) * 14 + this.cloudAmount * 16
+        const ch2 = 3 + (i % 3) * 2.2 + this.cloudAmount * 2
         ctx.fillRect(cx, cy, cw, ch2)
       }
     }
 
-    // 夜晚星点
-    if (ch.stars > 0.1 && tunnelAmt < 0.4) {
-      ctx.fillStyle = `rgba(240, 246, 255, ${(ch.stars * 0.8 * dim).toFixed(2)})`
-      for (let s = 0; s < 26; s++) {
-        const sx = (s * 23 + 7) % w
-        const sy = (s * 17 + 5) % Math.round(h * 0.52)
-        ctx.fillRect(sx, sy, 1.2, 1.2)
+    // 夜晚星点（多云/下雨时自动淡出）
+    const starVis = ch.stars * (1 - overcast * 0.9)
+    if (starVis > 0.08 && tunnelAmt < 0.4) {
+      ctx.fillStyle = `rgba(240, 246, 255, ${(starVis * 0.82 * dim).toFixed(2)})`
+      for (let s = 0; s < 36; s++) {
+        const sx = (s * 37 + 11) % w
+        const sy = (s * 19 + 5) % Math.round(h * 0.5)
+        ctx.fillRect(sx, sy, 1.3, 1.3)
       }
     }
 
@@ -987,6 +1269,12 @@ export class WindowWorld {
 
   update(dt: number, ch: DayNightChannels): void {
     this.stationChimePulse = false
+
+    // ---- 0. 天气平滑过渡（晴 / 多云 / 小雨）----
+    const targetRain = this.weatherMode === 'rain' ? 1 : 0
+    const targetCloud = this.weatherMode === 'clear' ? 0 : this.weatherMode === 'cloudy' ? 0.72 : 1
+    this.rainAmount = approach(this.rainAmount, targetRain, 0.85, dt)
+    this.cloudAmount = approach(this.cloudAmount, targetCloud, 0.85, dt)
 
     // ---- 1. 旅程速度与进出站状态机（350 km/h 巡航 ⇄ 站台停靠）----
     switch (this.journeyPhase) {
@@ -1011,6 +1299,11 @@ export class WindowWorld {
           this.journeyTimer = 7.5 // 停站 7.5 秒供乘客欣赏站台
           this.stationIdx = (this.stationIdx + 1) % STATIONS.length
           this.stationChimePulse = true
+          // 自动旅程模式下，每站出站后自动衔接下一段地貌
+          if (this.biomeMode === 'auto') {
+            this.currentBiome = BIOME_ORDER[this.stationIdx % BIOME_ORDER.length] ?? 'waterTown'
+            this.biomeTimer = 38
+          }
         }
         break
       }
@@ -1027,7 +1320,8 @@ export class WindowWorld {
         this.stationZ -= this.speedKmh * KMH_TO_MS * dt
         if (this.stationZ < -260 && this.speedKmh >= CRUISE_KMH - 2) {
           this.journeyPhase = 'cruising'
-          this.journeyTimer = 92 + Math.random() * 25
+          this.legDurationSec = 92 + Math.random() * 25
+          this.journeyTimer = this.legDurationSec
         }
         break
     }
@@ -1135,12 +1429,16 @@ export class WindowWorld {
       this.passingWinMat.color.setRGB(winGlow, winGlow * 0.9, winGlow * 0.72)
     }
 
-    // ---- 5. 24h 天空、大气雾色与昼夜/隧道亮度合成 ----
+    // ---- 5. 24h 天空、天气氛围色调与昼夜/隧道亮度合成 ----
     this.updateSkyCanvas(ch, T.amount)
-    const bright = Math.max(0.03, ch.windowWorld * (1 - T.amount * 0.95))
-    const ar = bright * ch.atmosphereTint[0]
-    const ag = bright * ch.atmosphereTint[1]
-    const ab = bright * ch.atmosphereTint[2]
+    const weatherDim = 1 - this.cloudAmount * 0.18 - this.rainAmount * 0.14
+    const bright = Math.max(0.03, ch.windowWorld * weatherDim * (1 - T.amount * 0.95))
+    const coolR = 1 - this.rainAmount * 0.12
+    const coolG = 1 - this.rainAmount * 0.06
+    const coolB = 1 + this.rainAmount * 0.08
+    const ar = bright * ch.atmosphereTint[0] * coolR
+    const ag = bright * ch.atmosphereTint[1] * coolG
+    const ab = bright * ch.atmosphereTint[2] * coolB
 
     this.terrainMat.color.setRGB(ar, ag, ab)
     this.trackMat.color.setRGB(ar, ag, ab)
@@ -1150,7 +1448,7 @@ export class WindowWorld {
       Math.min(1.2, ab * 0.96 + ch.skyHorizon[2] * 0.22 * (1 - T.amount)),
     )
 
-    // 江河水面：跨江大桥/水乡激活，日落与朝霞时映射天际金橙波光
+    // 江河水面 + 日落/夜晚波光反射带
     this.waterMesh.visible = this.wWater > 0.02
     if (this.waterMesh.visible) {
       this.waterMat.opacity = this.wWater
@@ -1159,6 +1457,20 @@ export class WindowWorld {
         Math.min(1.25, ag * 0.78 + ch.skyHorizon[1] * 0.45 * (1 - T.amount)),
         Math.min(1.25, ab * 0.88 + ch.skyHorizon[2] * 0.4 * (1 - T.amount)),
       )
+    }
+    const lowSunGlint = ch.sun > 0.12 && ch.sunElevation < 0.35 ? 1 - ch.sunElevation / 0.35 : 0
+    const moonGlint = ch.stars > 0.3 ? ch.stars * 0.45 : 0
+    const shimmerOp =
+      this.wWater * Math.max(lowSunGlint * 0.42, moonGlint * 0.3) * (1 - this.cloudAmount * 0.85) * (1 - T.amount)
+    this.waterShimmerMesh.visible = shimmerOp > 0.02
+    if (this.waterShimmerMesh.visible) {
+      this.waterShimmerMat.opacity = shimmerOp
+      if (lowSunGlint >= moonGlint) {
+        this.waterShimmerMat.color.setRGB(ch.sunColor[0], ch.sunColor[1] * 0.9, ch.sunColor[2] * 0.7)
+      } else {
+        this.waterShimmerMat.color.setRGB(0.68, 0.8, 1.0)
+      }
+      this.waterShimmerMesh.position.z = Math.sin(ch.sunAzimuth) * 42
     }
 
     // 立体丘陵随地貌权重平滑升降（避免生硬闪现）
@@ -1261,28 +1573,36 @@ export class WindowWorld {
     if (this.layers < 2) {
       this.windTowerMesh.visible = false
       this.windRotorMesh.visible = false
+      this.pylonTowerMesh.visible = false
+      this.overpassMesh.visible = false
+      this.overpassLightsMesh.visible = false
       return
     }
 
-    // ---- 10. 3D 建筑/江南民居/江轮对象池（按当前地貌形态实时塑形）----
-    const showProps = T.amount < 0.92 && (b === 'waterTown' || b === 'metroCity' || b === 'riverBridge')
-    this.buildingMesh.visible = showProps
-    if (showProps) {
-      for (let i = 0; i < this.propSlots.length; i++) {
+    // ---- 10. 3D 建筑/江南民居/白色蔬菜大棚/江轮对象池（按槽位绕回无缝过渡，彻底消除瞬切！）----
+    const propScroll = this.scroll * 0.88
+    const activeBldgs = this.buildingMesh.count
+    this.buildingMesh.visible = T.amount < 0.92 && activeBldgs > 0
+    if (this.buildingMesh.visible) {
+      let colorChanged = this.propColorsDirty
+      for (let i = 0; i < activeBldgs; i++) {
         const slot = this.propSlots[i]!
-        const z = wrap(slot.zBase - this.scroll * 0.88, PROP_SPAN) - PROP_SPAN / 2
+        if (advanceSlotBiome(slot, propScroll, PROP_SPAN, b)) {
+          colorChanged = true
+        }
+        const sb = slot.slotBiome
+        const z = wrap(slot.zBase - propScroll, PROP_SPAN) - PROP_SPAN / 2
         const x = slot.side * (slot.distX + (slot.side === -1 ? 4 : 0))
         this.quatTmp.setFromAxisAngle(AXIS_Y, (slot.seed % 4) * 0.4)
-        if (b === 'metroCity') {
+
+        if (sb === 'metroCity') {
           const h = 18 + (slot.seed % 6) * 11
           const w = 7 + (slot.seed % 3) * 3.5
           this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(w, h, w))
-          this.buildingMesh.setColorAt(
-            i,
-            this.tmpColor.setHex(slot.seed % 2 === 0 ? 0x5d728a : 0x7c8694),
-          )
-        } else if (b === 'riverBridge') {
-          // 江面远景航行货轮（仅保留稀疏船只）
+          if (colorChanged) {
+            this.buildingMesh.setColorAt(i, this.tmpColor.setHex(slot.seed % 2 === 0 ? 0x5d728a : 0x7c8694))
+          }
+        } else if (sb === 'riverBridge') {
           const activeShip = slot.seed % 5 === 0 ? 1 : 0.001
           this.quatTmp.identity()
           this.mTmp.compose(
@@ -1290,33 +1610,58 @@ export class WindowWorld {
             this.quatTmp,
             this.scaleTmp.set(4.2 * activeShip, 2.2 * activeShip, 18 * activeShip),
           )
-          this.buildingMesh.setColorAt(i, this.tmpColor.setHex(0x37495c))
+          if (colorChanged) this.buildingMesh.setColorAt(i, this.tmpColor.setHex(0x37495c))
+        } else if (sb === 'hillsTunnel') {
+          // 丘陵山区：稀疏农舍
+          const activeHut = slot.seed % 4 === 0 ? 1 : 0.001
+          this.mTmp.compose(
+            this.posTmp.set(x, -5.8, z),
+            this.quatTmp,
+            this.scaleTmp.set(4.2 * activeHut, 3.2 * activeHut, 5.2 * activeHut),
+          )
+          if (colorChanged) this.buildingMesh.setColorAt(i, this.tmpColor.setHex(0xd6d2c8))
+        } else if (sb === 'windPlains' || (sb === 'waterTown' && slot.seed % 4 === 1)) {
+          // 白色蔬菜大棚群（中国高铁沿线极具辨识度的农田景观）
+          const showShed = sb === 'waterTown' || slot.seed % 3 === 0 ? 1 : 0.001
+          this.quatTmp.identity()
+          this.mTmp.compose(
+            this.posTmp.set(x, -5.8, z),
+            this.quatTmp,
+            this.scaleTmp.set(5.4 * showShed, 1.9 * showShed, 16.5 * showShed),
+          )
+          if (colorChanged) this.buildingMesh.setColorAt(i, this.tmpColor.setHex(0xeef2f5))
         } else {
           // 江南水乡：白墙黛瓦坡屋顶民居群落
           const w = 4.6 + (slot.seed % 3) * 1.6
           const h = 3.8 + (slot.seed % 2) * 1.8
           this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(w, h, w * 1.25))
-          this.buildingMesh.setColorAt(
-            i,
-            this.tmpColor.setHex(slot.seed % 3 === 0 ? 0xd8d6cf : 0xe6e3da),
-          )
+          if (colorChanged) {
+            this.buildingMesh.setColorAt(i, this.tmpColor.setHex(slot.seed % 3 === 0 ? 0xd8d6cf : 0xe6e3da))
+          }
         }
         this.buildingMesh.setMatrixAt(i, this.mTmp)
       }
       this.buildingMesh.instanceMatrix.needsUpdate = true
-      if (this.buildingMesh.instanceColor) this.buildingMesh.instanceColor.needsUpdate = true
+      if (colorChanged && this.buildingMesh.instanceColor) {
+        this.buildingMesh.instanceColor.needsUpdate = true
+        this.propColorsDirty = false
+      }
     }
 
-    // ---- 11. 3D 林木群落（水乡 / 丘陵茂密，跨江大桥隐藏）----
-    const treeScale = b === 'riverBridge' ? 0 : b === 'hillsTunnel' ? 1.35 : b === 'waterTown' ? 1.0 : 0.55
-    this.treeMesh.visible = treeScale > 0.05 && T.amount < 0.92
+    // ---- 11. 3D 林木群落（同样按槽位绕回无缝过渡）----
+    const treeScroll = this.scroll * 0.92
+    const activeTrees = this.treeMesh.count
+    this.treeMesh.visible = T.amount < 0.92 && activeTrees > 0
     if (this.treeMesh.visible) {
       this.quatTmp.identity()
-      for (let i = 0; i < this.treeSlots.length; i++) {
+      for (let i = 0; i < activeTrees; i++) {
         const slot = this.treeSlots[i]!
-        const z = wrap(slot.zBase - this.scroll * 0.92, PROP_SPAN) - PROP_SPAN / 2
+        advanceSlotBiome(slot, treeScroll, PROP_SPAN, b)
+        const sb = slot.slotBiome
+        const ts = sb === 'riverBridge' ? 0.001 : sb === 'hillsTunnel' ? 1.35 : sb === 'waterTown' ? 1.0 : 0.55
+        const z = wrap(slot.zBase - treeScroll, PROP_SPAN) - PROP_SPAN / 2
         const x = slot.side * (slot.distX + (slot.side === -1 ? 4 : 0))
-        const s = (0.85 + (slot.seed % 4) * 0.25) * treeScale
+        const s = (0.85 + (slot.seed % 4) * 0.25) * ts
         this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(s, s, s))
         this.treeMesh.setMatrixAt(i, this.mTmp)
       }
@@ -1324,17 +1669,17 @@ export class WindowWorld {
     }
 
     // ---- 12. 北方旷野白色风力发电机矩阵（三叶风轮实时匀速旋转）----
-    const showWind = this.wWind > 0.04 && T.amount < 0.92
+    const showWind = this.wWind > 0.04 && T.amount < 0.92 && this.windTowerMesh.count > 0
     this.windTowerMesh.visible = showWind
     this.windRotorMesh.visible = showWind
     if (showWind) {
       this.rotorAngle = (this.rotorAngle + dt * 1.85) % (Math.PI * 2)
-      for (let i = 0; i < this.windSlots.length; i++) {
+      const activeWind = this.windTowerMesh.count
+      for (let i = 0; i < activeWind; i++) {
         const slot = this.windSlots[i]!
         const z = wrap(slot.zBase - this.scroll * 0.85, PROP_SPAN) - PROP_SPAN / 2
         const x = slot.side * (slot.distX + 10)
         const s = this.wWind * (0.85 + (slot.seed % 3) * 0.15)
-        // 面向列车略带偏角，让乘客清晰看见三叶风轮旋转轮廓
         this.quatTmp.setFromAxisAngle(AXIS_Y, slot.side === 1 ? -Math.PI * 0.38 : Math.PI * 0.38)
         this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleTmp.set(s, s, s))
         this.windTowerMesh.setMatrixAt(i, this.mTmp)
@@ -1346,6 +1691,47 @@ export class WindowWorld {
       }
       this.windTowerMesh.instanceMatrix.needsUpdate = true
       this.windRotorMesh.instanceMatrix.needsUpdate = true
+    }
+
+    // ---- 13. 远景高压输电铁塔 & 跨线公路立交桥（含夜间红白车灯流）----
+    const showPylons = T.amount < 0.92 && this.wBridge < 0.6 && this.pylonTowerMesh.count > 0
+    this.pylonTowerMesh.visible = showPylons
+    if (showPylons) {
+      this.quatTmp.identity()
+      const activePylons = this.pylonTowerMesh.count
+      for (let i = 0; i < activePylons; i++) {
+        const slot = this.pylonSlots[i]!
+        const z = wrap(slot.zBase - this.scroll * 0.82, PROP_SPAN) - PROP_SPAN / 2
+        const x = slot.side * slot.distX
+        this.mTmp.compose(this.posTmp.set(x, -5.8, z), this.quatTmp, this.scaleOne)
+        this.pylonTowerMesh.setMatrixAt(i, this.mTmp)
+      }
+      this.pylonTowerMesh.instanceMatrix.needsUpdate = true
+    }
+
+    const showOverpass = T.amount < 0.9 && !this.stationGroup.visible && this.wBridge < 0.5
+    this.overpassMesh.visible = showOverpass
+    const nightTrafficOp = showOverpass ? ch.townLights * 0.88 * (1 - T.amount) : 0
+    this.overpassLightsMesh.visible = nightTrafficOp > 0.04
+    if (showOverpass) {
+      this.quatTmp.identity()
+      const ovSpan = 420
+      for (let k = 0; k < 2; k++) {
+        const z = wrap(k * 210 + 130 - this.scroll, ovSpan) - ovSpan / 2
+        this.mTmp.compose(this.posTmp.set(0, 0, z), this.quatTmp, this.scaleOne)
+        this.overpassMesh.setMatrixAt(k, this.mTmp)
+        if (this.overpassLightsMesh.visible) {
+          this.overpassLightsMesh.setMatrixAt(k, this.mTmp)
+        }
+      }
+      this.overpassMesh.instanceMatrix.needsUpdate = true
+      if (this.overpassLightsMesh.visible) {
+        this.overpassLightsMat.opacity = nightTrafficOp
+        if (this.overpassLightsMat.map) {
+          this.overpassLightsMat.map.offset.x = (performance.now() * 0.00025) % 1
+        }
+        this.overpassLightsMesh.instanceMatrix.needsUpdate = true
+      }
     }
   }
 

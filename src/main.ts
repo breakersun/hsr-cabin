@@ -10,6 +10,12 @@ import { ErrorGuard } from './ui/errorGuard'
 
 ErrorGuard.install()
 
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('./sw.js').catch(() => undefined)
+  })
+}
+
 void bootApp().catch((err: unknown) => {
   const guard = ErrorGuard.get()
   guard?.report('boot', err instanceof Error ? err.message : String(err), err instanceof Error ? err.stack : undefined)

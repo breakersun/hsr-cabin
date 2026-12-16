@@ -8,7 +8,7 @@
  */
 
 import type { TimePreset } from '../interaction/dayNight'
-import type { BiomeId } from '../world/windowWorld'
+import { ROUTE_STATIONS, WEATHER_LABELS, type BiomeId, type WeatherMode } from '../world/windowWorld'
 
 export interface JumpPoint {
   id: string
@@ -25,6 +25,7 @@ export interface HudCallbacks {
   onToggleDayNight(): void
   onToggleAutoTime(): void
   onTimePreset(p: TimePreset): void
+  onWeather(w: WeatherMode): void
   onBiome(b: BiomeId | 'auto'): void
   onStationStop(): void
   onToggleSound(): void
@@ -35,12 +36,14 @@ export interface HudCallbacks {
 }
 
 export interface HudState {
+  carLabel: string
   night: boolean
   autoTime: boolean
   fly: boolean
   demo: boolean
   sound: boolean
   quality: 'auto' | 'low' | 'mid' | 'high'
+  weatherMode: WeatherMode
   biomeMode: BiomeId | 'auto'
   seatedLabel: string | null
   speedKmh: number
@@ -48,6 +51,8 @@ export interface HudState {
   periodLabel: string
   biomeLabel: string
   stationLabel: string
+  routeProgress: number
+  routeLegIndex: number
 }
 
 const el = (tag: string, cls: string, text?: string): HTMLElement => {
@@ -57,11 +62,14 @@ const el = (tag: string, cls: string, text?: string): HTMLElement => {
   return e
 }
 
+/** 6 大全列快捷跳转点（PRD §3.1/§4.1：司机室 / 商务座 / 二等座 / 餐车 / 卫生间 / 电茶炉） */
 export const JUMP_POINTS: JumpPoint[] = [
-  { id: 'front', name: '前部客室', x: 0.12, z: 7.5, yaw: 0 },
+  { id: 'cab', name: '司机室', x: 0, z: 36.1, yaw: Math.PI },
+  { id: 'business', name: '商务座', x: -0.28, z: 16.4, yaw: Math.PI },
+  { id: 'economy', name: '二等座', x: 0.12, z: 7.5, yaw: 0 },
+  { id: 'cafe', name: '餐车吧台', x: 0.18, z: -16.8, yaw: 0 },
+  { id: 'lavatory', name: '卫生间', x: 0.16, z: -7.52, yaw: Math.PI / 2 },
   { id: 'boiler', name: '电茶炉', x: -0.45, z: -4.32, yaw: Math.PI / 2 },
-  { id: 'vanity', name: '盥洗台', x: 0.35, z: -7.48, yaw: -Math.PI / 2 },
-  { id: 'vestibule', name: '通过台', x: 0, z: 10.2, yaw: Math.PI },
 ]
 
 export class Hud {
@@ -79,7 +87,10 @@ export class Hud {
   private flyBtn: HTMLElement
   private demoBtn: HTMLElement
   private soundMenuBtn: HTMLElement
+  private routeFillEl: HTMLElement
+  private routeDots: HTMLElement[] = []
   private qualityBtns = new Map<string, HTMLElement>()
+  private weatherBtns = new Map<string, HTMLElement>()
   private biomeBtns = new Map<string, HTMLElement>()
   private toastEl: HTMLElement
   private targetTimer = 0
@@ -92,11 +103,11 @@ export class Hud {
   ) {
     this.root = document.getElementById('app') ?? document.body
 
-    // 顶部左：实时车速、时刻与窗外地貌状态徽标
+    // 顶部左：实时车厢、车速、时刻与窗外地貌状态徽标
     const badge = el('div', 'hud', '')
     badge.id = 'badge'
     this.badgeLine1 = el('div', 'line1', '05车 二等座 · 350 km/h · 10:30')
-    this.badgeLine2 = el('div', 'line2', '窗外：江南水乡 · 下一站：江南新城')
+    this.badgeLine2 = el('div', 'line2', '窗外：江南水乡 · 晴朗 · 下一站：江南新城')
     badge.append(this.badgeLine1, this.badgeLine2)
     this.root.append(badge)
 
@@ -121,8 +132,27 @@ export class Hud {
       return row
     }
 
-    // 1) 乘车位置与快速入座
-    const jumpRow = buildSection('乘车与位置')
+    // 0) 本趟行程微缩路线图（Phase C：完整线路旅程进度条）
+    this.menuEl.append(el('h3', '', '本趟行程路线图（G102 次）'))
+    const routeBox = el('div', 'route-map', '')
+    const routeTrack = el('div', 'route-track', '')
+    this.routeFillEl = el('div', 'route-fill', '')
+    routeTrack.append(this.routeFillEl)
+    const routeStops = el('div', 'route-stops', '')
+    ROUTE_STATIONS.forEach((stName, i) => {
+      const item = el('div', 'route-stop', '')
+      const dot = el('span', 'dot', '')
+      const lbl = el('span', 'lbl', stName.slice(0, 3))
+      item.append(dot, lbl)
+      if (i === 0) item.classList.add('passed')
+      this.routeDots.push(item)
+      routeStops.append(item)
+    })
+    routeBox.append(routeTrack, routeStops)
+    this.menuEl.append(routeBox)
+
+    // 1) 全列编组跳转与快速入座
+    const jumpRow = buildSection('全列编组与入座')
     const sitBtn = el('button', 'hud-btn primary', '靠窗入座(6F)')
     sitBtn.addEventListener('click', () => {
       this.cb.onSitWindow()
@@ -138,11 +168,22 @@ export class Hud {
       jumpRow.append(b)
     }
 
-    // 2) 24h 时间与天光
-    const timeRow = buildSection('时间与光影')
+    // 2) 天气与 24h 时间光影
+    const weatherRow = buildSection('天气与天光')
+    const weathers: [WeatherMode, string][] = [
+      ['clear', '晴朗'],
+      ['cloudy', '多云'],
+      ['rain', '小雨'],
+    ]
+    for (const [w, label] of weathers) {
+      const b = el('button', 'hud-btn', label)
+      b.addEventListener('click', () => this.cb.onWeather(w))
+      this.weatherBtns.set(w, b)
+      weatherRow.append(b)
+    }
     this.autoTimeBtn = el('button', 'hud-btn', '时间流逝')
     this.autoTimeBtn.addEventListener('click', () => this.cb.onToggleAutoTime())
-    timeRow.append(this.autoTimeBtn)
+    weatherRow.append(this.autoTimeBtn)
     const presets: [TimePreset, string][] = [
       ['dawn', '清晨'],
       ['day', '白昼'],
@@ -153,7 +194,7 @@ export class Hud {
     for (const [preset, label] of presets) {
       const b = el('button', 'hud-btn', label)
       b.addEventListener('click', () => this.cb.onTimePreset(preset))
-      timeRow.append(b)
+      weatherRow.append(b)
     }
 
     // 3) 窗外地形地貌与站点停靠
@@ -275,8 +316,8 @@ export class Hud {
 
   private setHintText(): void {
     const txt = this.isTouch
-      ? '摇杆移动 · 右侧滑视角 · 点击坐垫入座 · 点击桌板/窗帘/茶炉交互'
-      : 'WASD 移动 · 点击坐垫入座 · 点击/E 交互(桌板/靠背/窗帘/茶炉) · N 昼夜 · F 飞行'
+      ? '摇杆穿行全列 · 右侧滑视角 · 点击座椅/行李架/旋转脚踏/卫生间/咖啡机交互'
+      : 'WASD 穿行全列 · 点击/E 交互(入座/转椅/行李/茶炉/咖啡/卫生间) · N 昼夜 · F 飞行'
     this.hintEl.prepend(document.createTextNode(txt + '  '))
   }
 
@@ -305,14 +346,16 @@ export class Hud {
   /** 主循环每帧调用；内部复合键脏检查，状态未变化时零 DOM 写。 */
   updateState(s: HudState): void {
     const spd = Math.round(s.speedKmh)
+    const progPct = Math.round(s.routeProgress * 100)
     const key =
-      `${spd}|${s.clockText}|${s.periodLabel}|${s.biomeLabel}|${s.stationLabel}|` +
-      `${s.seatedLabel ?? ''}|${s.night}|${s.autoTime}|${s.fly}|${s.demo}|${s.sound}|${s.quality}|${s.biomeMode}`
+      `${s.carLabel}|${spd}|${s.clockText}|${s.periodLabel}|${s.biomeLabel}|${s.stationLabel}|` +
+      `${s.seatedLabel ?? ''}|${s.night}|${s.autoTime}|${s.fly}|${s.demo}|${s.sound}|` +
+      `${s.quality}|${s.weatherMode}|${s.biomeMode}|${progPct}|${s.routeLegIndex}`
     if (key === this.lastKey) return
     this.lastKey = key
 
-    this.badgeLine1.textContent = `05车 二等座 · ${spd} km/h · ${s.clockText} ${s.periodLabel}`
-    this.badgeLine2.textContent = `窗外：${s.biomeLabel} · ${s.stationLabel}`
+    this.badgeLine1.textContent = `${s.carLabel} · ${spd} km/h · ${s.clockText} ${s.periodLabel}`
+    this.badgeLine2.textContent = `窗外：${s.biomeLabel} · ${WEATHER_LABELS[s.weatherMode]} · ${s.stationLabel}`
 
     if (s.seatedLabel) {
       this.standBtn.textContent = `已入座 ${s.seatedLabel} · 点击起身`
@@ -321,6 +364,12 @@ export class Hud {
       this.standBtn.classList.add('hidden')
     }
 
+    this.routeFillEl.style.width = `${progPct}%`
+    this.routeDots.forEach((dot, i) => {
+      dot.classList.toggle('passed', i <= s.routeLegIndex)
+      dot.classList.toggle('active', i === s.routeLegIndex + 1)
+    })
+
     this.soundQuickBtn.textContent = s.sound ? '音效:开' : '静音'
     this.soundQuickBtn.classList.toggle('on', s.sound)
     this.soundMenuBtn.classList.toggle('on', s.sound)
@@ -328,6 +377,7 @@ export class Hud {
     this.flyBtn.classList.toggle('on', s.fly)
     this.demoBtn.classList.toggle('on', s.demo)
     for (const [q, b] of this.qualityBtns) b.classList.toggle('on', q === s.quality)
+    for (const [w, b] of this.weatherBtns) b.classList.toggle('on', w === s.weatherMode)
     for (const [bm, b] of this.biomeBtns) b.classList.toggle('on', bm === s.biomeMode)
   }
 }

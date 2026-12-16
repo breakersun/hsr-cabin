@@ -3,7 +3,7 @@
  * 分帧生成场景（每帧一步，带进度条），失败时降级到错误页。
  */
 
-import { DirectionalLight, HemisphereLight, PointLight, Vector3 } from 'three'
+import { DirectionalLight, Group, HemisphereLight, PointLight, Vector3 } from 'three'
 import { Engine } from './engine'
 import { AdaptiveGovernor } from './quality/adaptive'
 import { collectSignals, detectTier, qualityForTier, type QualitySettings, type Tier } from './quality/detect'
@@ -15,11 +15,13 @@ import { Player } from './controls/player'
 import { TouchControls } from './controls/touch'
 import { DesktopControls, safeRequestPointerLock } from './controls/desktop'
 import { buildCabinEnvironment, buildMaterials } from './world/materials'
+import { createStaticBuckets } from './world/geo'
 import { buildCabin, CAR } from './world/cabin'
 import { SeatRows, type SeatRef } from './world/seats'
 import { Interior } from './world/interior'
 import { DoorSystem } from './world/doors'
-import { BIOME_LABELS, WindowWorld } from './world/windowWorld'
+import { BusinessCar, CafeCar, computeVisibleCarIndices, DriverCab, type CarChunk } from './world/consist'
+import { BIOME_LABELS, WEATHER_LABELS, WindowWorld } from './world/windowWorld'
 import { Hud, type JumpPoint } from './ui/hud'
 import { DebugPanel } from './ui/debugPanel'
 import { ErrorGuard } from './ui/errorGuard'
@@ -61,41 +63,75 @@ export async function bootApp(): Promise<void> {
   const camera = engine.camera
 
   // ---- PMREM 室内环境反射贴图 & PBR 多通道材质 ----
-  updateBoot(16, '烘焙车厢环境光与程序化材质')
+  updateBoot(14, '烘焙车厢环境光与程序化材质')
   await nextFrame()
   const cabinEnv = buildCabinEnvironment(engine.renderer)
   scene.environment = cabinEnv.envMap
   const mats = buildMaterials(quality.textureScale)
 
-  // ---- 车厢与通过台 ----
-  updateBoot(30, '搭建流线车厢与圆角双层车窗')
+  // ---- 05车：二等座车厢（共享静态材质桶合批，省 6 Draw Calls）----
+  updateBoot(26, '搭建 05 车二等座车厢与可连通风挡')
   await nextFrame()
-  const cabin = buildCabin(mats, quality.textureScale)
-  scene.add(cabin.group)
+  const sharedBuckets = createStaticBuckets()
+  const economyGroup = new Group()
+  const cabin = buildCabin(mats, quality.textureScale, { buckets: sharedBuckets, openGangways: true })
+  economyGroup.add(cabin.group)
   const world = new CollisionWorld()
   for (const c of cabin.colliders) world.addStatic(c)
 
-  // ---- 12 排 3+2 人体工学座椅 ----
-  updateBoot(46, '安装 12 排人体工学 3+2 座椅')
+  // ---- 12 排 3+2 人体工学座椅（含整排 180° 旋转与靠背网袋读物）----
+  updateBoot(38, '安装 12 排人体工学 3+2 座椅')
   await nextFrame()
   const seats = new SeatRows(mats, quality.shadows)
-  scene.add(seats.group)
+  economyGroup.add(seats.group)
   for (const c of seats.colliders) world.addStatic(c)
 
-  // ---- 客室内饰与端部服务设施区 ----
-  updateBoot(62, '布置行李架、电茶炉、盥洗台与随身微道具')
+  // ---- 客室内饰、可进入卫生间与行李架交互 ----
+  updateBoot(50, '布置行李架、电茶炉、可进入卫生间与随身微道具')
   await nextFrame()
-  const interior = new Interior(mats, quality.shadows)
-  scene.add(interior.group)
+  const interior = new Interior(mats, quality.shadows, sharedBuckets)
+  economyGroup.add(interior.group)
   for (const c of interior.colliders) world.addStatic(c)
+  world.setDynamic('wcDoor', interior.wcDoorCollider)
+  interior.setOnWcPassableChange((passable) => {
+    world.setDynamic('wcDoor', passable ? null : interior.wcDoorCollider)
+  })
+  scene.add(economyGroup)
 
-  // ---- 通过台感应门 ----
-  updateBoot(74, '安装通过台感应玻璃门')
+  // ---- 多车厢编组：06车 餐车 + 04车 商务座 + 01车 司机室（按距离分块裁剪）----
+  updateBoot(64, '编组 04 车商务座、06 车餐车吧台与 01 车司机室')
+  await nextFrame()
+  const cafeCar = new CafeCar(mats)
+  const businessCar = new BusinessCar(mats)
+  const driverCab = new DriverCab(mats)
+  for (const car of [cafeCar.chunk, businessCar.chunk, driverCab.chunk]) {
+    scene.add(car.group)
+    for (const c of car.colliders) world.addStatic(c)
+  }
+
+  const carChunks: CarChunk[] = [
+    cafeCar.chunk,
+    {
+      id: 'economy',
+      carNumber: '05车',
+      name: '二等座',
+      zMin: -CAR.halfL,
+      zMax: CAR.halfL,
+      group: economyGroup,
+      colliders: [],
+    },
+    businessCar.chunk,
+    driverCab.chunk,
+  ]
+
+  // ---- 全列 3 处自动感应玻璃门（前通过台 / 后通过台 / 商务座-司机室隔断）----
+  updateBoot(74, '安装全列 3 处自动感应玻璃门')
   await nextFrame()
   const doors = new DoorSystem(
     [
       { id: 'doorF', z: CAR.vestibuleZ },
       { id: 'doorR', z: -CAR.vestibuleZ },
+      { id: 'doorCab', z: 34.42 },
     ],
     mats,
   )
@@ -104,16 +140,17 @@ export async function bootApp(): Promise<void> {
   doors.setOnPassableChange((id, passable) => {
     const i = doors.doors.findIndex((d) => d.id === id)
     if (i >= 0) world.setDynamic(id, passable ? null : doors.collider(i))
+    if (passable) sound.playDoorSound()
   })
 
-  // ---- 24h 多地貌窗外世界 ----
-  updateBoot(86, '构建多地形地貌与窗外铁路景观')
+  // ---- 24h 多地貌与多天气窗外世界 ----
+  updateBoot(84, '构建 24h 多地形多天气窗外世界')
   await nextFrame()
   const windowWorld = new WindowWorld(quality.textureScale, quality.sceneryLayers)
   scene.add(windowWorld.group)
 
-  // ---- 光照（半球天光 + 动态太阳斜射光 + 客室/服务区暖白补光）----
-  updateBoot(93, '校准 24h 动态光影')
+  // ---- 光照（半球天光 + 动态太阳斜射光 + 客室/邻车柔光补光）----
+  updateBoot(92, '校准 24h 动态光影')
   await nextFrame()
   const hemi = new HemisphereLight(0xfff5e4, 0x6b707a, 0.85)
   scene.add(hemi)
@@ -136,7 +173,7 @@ export async function bootApp(): Promise<void> {
   const points = [
     new PointLight(0xffddb0, 0.42, 11, 1.5),
     new PointLight(0xffddb0, 0.42, 11, 1.5),
-    new PointLight(0xffe5c2, 0.36, 8, 1.5), // 服务区与盥洗台柔和补光
+    new PointLight(0xffe5c2, 0.36, 8, 1.5),
   ]
   points[0]?.position.set(0.1, 2.12, 5.2)
   points[1]?.position.set(0.1, 2.12, -0.6)
@@ -159,9 +196,9 @@ export async function bootApp(): Promise<void> {
   })
 
   // ---- 玩家、24h 时间控制器与程序化声景 ----
-  updateBoot(97, '连接乘车交互与控制系统')
+  updateBoot(97, '连接全列乘车交互与控制系统')
   await nextFrame()
-  const shell = makeAabb(0, 1.15, 0, CAR.halfW - 0.05, CAR.height / 2 + 0.6, CAR.halfL - 0.05)
+  const shell = makeAabb(0, 1.15, 2.25, CAR.halfW - 0.05, CAR.height / 2 + 0.6, 36.7)
   const player = new Player(shell)
   player.onCorrupt = () => guard.report('camera', '相机姿态出现非有限值（NaN/Inf），已回退最近良好姿态')
 
@@ -220,6 +257,11 @@ export async function bootApp(): Promise<void> {
       const names = { dawn: '清晨朝霞', day: '晴朗白昼', sunset: '金色夕阳', dusk: '蓝调暮色', night: '静谧夜晚' }
       hud.toast(`天光已切换至：${names[preset]}`)
     },
+    onWeather: (w) => {
+      windowWorld.setWeather(w)
+      engine.noteActivity()
+      hud.toast(`天气已切换至：${WEATHER_LABELS[w]}`)
+    },
     onBiome: (bm) => {
       windowWorld.setBiome(bm)
       engine.noteActivity()
@@ -258,7 +300,7 @@ export async function bootApp(): Promise<void> {
       player.freeFly = !player.freeFly
       engine.scenicHold = false
       engine.noteActivity()
-      hud.toast(player.freeFly ? '自由飞行：开（免碰撞，限车厢内）' : '自由飞行：关')
+      hud.toast(player.freeFly ? '自由飞行：开（免碰撞，限全列内）' : '自由飞行：关')
     },
     onToggleDemo: () => {
       engine.demoMode = !engine.demoMode
@@ -272,7 +314,7 @@ export async function bootApp(): Promise<void> {
 
   const picker = new Picker(camera, canvas)
 
-  // ---- 交互注册（坐垫入座 + 靠背倾角 + 小桌板 + 遮阳帘 + 阅读灯 + 电茶炉 + 感应门）----
+  // ---- 交互注册（全列座椅/转椅脚踏/行李架/遮阳帘/阅读灯/电茶炉/卫生间/商务座/咖啡机/感应门）----
   const seatMeshes = seats.pickMeshes
   picker.register(seatMeshes.cushion, {
     label: (i) => {
@@ -302,6 +344,7 @@ export async function bootApp(): Promise<void> {
       const s = seats.seats[i ?? 0]
       if (!s) return
       s.back.toggle()
+      sound.playTrayClick()
       return `${s.label} 靠背 ${s.back.state === 'reclining' ? '后仰调节' : '恢复直立'}`
     },
     setHighlight: (i, on) => seats.setHighlight(i ?? 0, 'back', on),
@@ -315,9 +358,21 @@ export async function bootApp(): Promise<void> {
       const s = seats.seats[i ?? 0]
       if (!s) return
       s.tray.toggle()
+      sound.playTrayClick()
       return s.tray.state === 'deploying' ? `${s.label} 背挂小桌板已展开` : `${s.label} 背挂小桌板已收起`
     },
     setHighlight: (i, on) => seats.setHighlight(i ?? 0, 'tray', on),
+  })
+  picker.register(seatMeshes.pedal, {
+    label: (i) => {
+      const bank = seats.banks[i ?? 0]
+      return bank ? `${bank.label} 旋转脚踏（点击整排 180° 转向）` : '座椅旋转脚踏'
+    },
+    onInteract: (i) => {
+      sound.playTrayClick()
+      return seats.toggleBankRotation(i ?? 0)
+    },
+    setHighlight: (i, on) => seats.setHighlight(i ?? 0, 'pedal', on),
   })
   picker.register(interior.curtainMeshRef, {
     label: (i) => {
@@ -338,13 +393,43 @@ export async function bootApp(): Promise<void> {
     },
     onInteract: (i) => {
       interior.toggleLamp(i ?? 0)
+      sound.playTrayClick()
       const l = interior.lamps[i ?? 0]
       return l?.on ? '阅读射灯已开启' : '阅读射灯已关闭'
     },
   })
+  picker.register(interior.luggageSlotMeshRef, {
+    label: (i) => {
+      const sl = interior.luggageSlots[i ?? 0]
+      if (!sl) return '行李架空位'
+      return sl.machine.state === 'stowed' ? `${sl.label}（点击取下行李箱）` : `${sl.label}（点击放上随身行李箱）`
+    },
+    onInteract: (i) => {
+      sound.playLuggageThud()
+      return interior.toggleLuggageSlot(i ?? 0)
+    },
+  })
   picker.register(interior.boilerMeshRef, {
     label: () => '98℃ 电茶炉（点击取杯接开水）',
-    onInteract: () => interior.boilerPress(),
+    onInteract: () => {
+      const msg = interior.boilerPress()
+      if (interior.boiler.state === 'dispensing') sound.playBoilerPour()
+      return msg
+    },
+  })
+  picker.register(interior.wcDoorMeshRef, {
+    label: () => (interior.wcDoor.open ? '卫生间推拉门（点击关闭）' : '卫生间推拉门（点击推开进入）'),
+    onInteract: () => {
+      sound.playDoorSound()
+      return interior.toggleWcDoor()
+    },
+  })
+  picker.register(interior.wcLockMeshRef, {
+    label: () => (interior.isWcOccupied ? '卫生间反锁旋钮（点击解锁）' : '卫生间反锁旋钮（点击反锁）'),
+    onInteract: () => {
+      sound.playTrayClick()
+      return interior.toggleWcLock()
+    },
   })
   picker.register(doors.panelMeshRef, {
     label: () => '通过台自动感应门',
@@ -352,7 +437,62 @@ export async function bootApp(): Promise<void> {
       const d = doors.doorByInstance(i ?? 0)
       if (!d) return
       d.machine.toggle()
+      sound.playDoorSound()
       return d.machine.state === 'opening' ? '感应门：开启' : '感应门：关闭'
+    },
+  })
+
+  // 04 车商务座交互（坐垫入座 + 靠背三档全平调节）
+  const bizMeshes = businessCar.pickMeshes
+  picker.register(bizMeshes.cushion, {
+    label: (i) => {
+      const s = businessCar.seats[i ?? 0]
+      return s ? `${s.label}（${s.machine.stageLabel} · 点击入座）` : '商务座'
+    },
+    onInteract: (i) => {
+      const s = businessCar.seats[i ?? 0]
+      if (!s) return
+      const bizSeatIdx = 1000 + s.index
+      if (player.seated?.index === bizSeatIdx) {
+        player.standUp()
+        engine.scenicHold = false
+        return '已起身返回过道'
+      }
+      player.sitInSeat({
+        index: bizSeatIdx,
+        label: s.label,
+        x: s.x,
+        z: s.z,
+        windowSide: s.windowSide,
+      })
+      engine.scenicHold = true
+      engine.noteActivity()
+      return `已入座 ${s.label} · 点击靠背可切换 坐姿⇄半躺⇄全平`
+    },
+    setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'cushion', on),
+  })
+  picker.register(bizMeshes.back, {
+    label: (i) => {
+      const s = businessCar.seats[i ?? 0]
+      return s ? `${s.label} 电动调节（当前：${s.machine.stageLabel} · 点击切换）` : '商务座调节'
+    },
+    onInteract: (i) => {
+      const s = businessCar.seats[i ?? 0]
+      if (!s) return
+      s.machine.cycle()
+      sound.playTrayClick()
+      return `${s.label} 已切换为：${s.machine.stageLabel}`
+    },
+    setHighlight: (i, on) => businessCar.setHighlight(i ?? 0, 'back', on),
+  })
+
+  // 06 车餐车吧台意式咖啡机交互
+  picker.register(cafeCar.coffeeMeshRef, {
+    label: () => '吧台意式咖啡机（点击萃取现磨咖啡）',
+    onInteract: () => {
+      const msg = cafeCar.pressCoffee()
+      if (cafeCar.coffeeMachine.state === 'dispensing') sound.playBoilerPour()
+      return msg
     },
   })
 
@@ -559,8 +699,23 @@ export async function bootApp(): Promise<void> {
     player.move({ forward, strafe, run, lift }, dt, world)
     engine.scenicHold = player.seated !== null
 
-    const ownSeat = player.seated ? seats.seats[player.seated.index] : undefined
-    const seatTrans = player.updateSeatTransition(dt, ownSeat ? ownSeat.back.progress : 0)
+    // 自身座椅后仰进度（兼容二等座与商务座）
+    let ownRecline = 0
+    if (player.seated) {
+      if (player.seated.index >= 1000) {
+        ownRecline = businessCar.seats[player.seated.index - 1000]?.machine.progress ?? 0
+      } else {
+        ownRecline = seats.seats[player.seated.index]?.back.progress ?? 0
+      }
+    }
+    const seatTrans = player.updateSeatTransition(dt, ownRecline)
+
+    // ---- 多车厢分块距离裁剪（守住移动端 <60 Draw Calls / <80k 面红线）----
+    const cull = computeVisibleCarIndices(player.z, carChunks)
+    for (let i = 0; i < carChunks.length; i++) {
+      carChunks[i]!.group.visible = cull.visible[i] ?? false
+    }
+    const currentCar = carChunks[cull.currentIdx] ?? carChunks[1]!
 
     // 感应门探测
     let doorAnim = false
@@ -573,14 +728,20 @@ export async function bootApp(): Promise<void> {
 
     const seatsAnim = seats.update(dt)
     const interiorAnim = interior.update(dt)
+    const bizAnim = businessCar.chunk.group.visible ? businessCar.update(dt) : false
+    const cafeAnim = cafeCar.chunk.group.visible ? cafeCar.update(dt) : false
     dayNight.update(dt)
     const ch = dayNight.sample()
     windowWorld.update(dt, ch)
+    if (driverCab.chunk.group.visible) {
+      driverCab.updateDashboard(windowWorld.speedKmh, windowWorld.nextStation)
+    }
 
     // ---- 24h 动态太阳角度、色温、PMREM 环境反射与隧道遮光联动 ----
     const T = windowWorld.tunnel.amount
     const curtainFactor = 1 + (interior.curtainOpenRatio() - 1) * 0.12
-    hemi.intensity = ch.ambient * 2.15 * curtainFactor * (1 - T * 0.38)
+    const weatherSunDim = 1 - windowWorld.cloudAmount * 0.55 - windowWorld.rainAmount * 0.25
+    hemi.intensity = ch.ambient * 2.15 * curtainFactor * (1 - T * 0.38) * (1 - windowWorld.rainAmount * 0.15)
     hemi.color.setRGB(
       0.88 + ch.skyHorizon[0] * 0.14,
       0.86 + ch.skyHorizon[1] * 0.14,
@@ -595,14 +756,33 @@ export async function bootApp(): Promise<void> {
       Math.cos(elev) * Math.sin(ch.sunAzimuth) * sunR,
     )
     sun.color.setRGB(ch.sunColor[0], ch.sunColor[1], ch.sunColor[2])
-    sun.intensity = ch.sun * 1.55 * curtainFactor * (1 - T)
+    sun.intensity = ch.sun * 1.55 * curtainFactor * Math.max(0.15, weatherSunDim) * (1 - T)
     sun.castShadow = quality.shadows && sun.intensity > 0.05
 
     scene.environmentIntensity = ch.envIntensity * (1 - T * 0.35)
     for (const p of points) p.intensity = ch.cabinPoint * 2.4 * (1 + T * 0.18)
     cabin.stripsMat.emissiveIntensity = ch.strips * 1.65 * (1 + T * 0.12)
+    // 夜间过道地脚暖黄氛围引导灯带（夜晚或隧道自动亮起，白天隐藏省 1 Draw Call）
+    const nightBoost = Math.max(ch.townLights, T)
+    cabin.floorGuideMesh.visible = nightBoost > 0.08
+    if (cabin.floorGuideMesh.visible) {
+      cabin.floorGuideMat.emissiveIntensity = 0.25 + nightBoost * 1.35
+    }
     cabin.screenMat.emissiveIntensity = ch.screen * 1.15
-    cabin.glassMat.opacity = 0.09 + ch.glassReflect * 0.28
+    cabin.glassMat.opacity = 0.09 + ch.glassReflect * 0.28 + windowWorld.rainAmount * 0.06
+
+    // 小雨模式车窗斜向雨丝划痕动画（非雨天 visible=false = 0 Draw Call）
+    const showRainGlass = windowWorld.rainAmount > 0.02 && T < 0.85
+    cabin.rainGlassMesh.visible = showRainGlass
+    if (showRainGlass) {
+      cabin.rainGlassMat.opacity = windowWorld.rainAmount * 0.52 * (1 - T)
+      const rMap = cabin.rainGlassMat.map
+      if (rMap) {
+        const streakSpeed = 0.45 + (windowWorld.speedKmh / 350) * 2.6
+        rMap.offset.x = (rMap.offset.x + dt * streakSpeed) % 1
+        rMap.offset.y = (rMap.offset.y + dt * (0.28 + streakSpeed * 0.12)) % 1
+      }
+    }
 
     // ---- 车内双端 LED 点阵屏实时遥测与平滑滚动 ----
     const stationStatus =
@@ -616,6 +796,7 @@ export async function bootApp(): Promise<void> {
       clockText: dayNight.clockText,
       stationText: stationStatus,
       biomeText: windowWorld.biomeLabel,
+      wcOccupied: interior.isWcOccupied,
     })
     const scr = cabin.screenMat.map
     if (scr) scr.offset.x = (performance.now() * 0.000022) % 1
@@ -637,12 +818,13 @@ export async function bootApp(): Promise<void> {
       camera.position.x += (Math.sin(swayT * 1.18) * 0.0034 + windowWorld.passingTrainPulse * Math.sin(swayT * 14) * 0.0022) * swayAmp
     }
 
-    // ---- WebAudio 合成声景同步 ----
+    // ---- WebAudio 合成声景同步（含小雨敲窗声）----
     sound.update(
       windowWorld.speedKmh,
       T,
       windowWorld.passingTrainPulse,
       windowWorld.stationChimePulse,
+      windowWorld.rainAmount,
     )
 
     // ---- 桌面悬停提示（节流：支持 Pointer Lock 中心准星与沙盒光标坐标双模式）----
@@ -666,12 +848,14 @@ export async function bootApp(): Promise<void> {
     debugPanel.update()
     governor.onFrame(dt * 1000)
     hud.updateState({
+      carLabel: `${currentCar.carNumber} ${currentCar.name}`,
       night: dayNight.isNight,
       autoTime: dayNight.autoCycle,
       fly: player.freeFly,
       demo: engine.demoMode,
       sound: sound.enabled,
       quality: qualityMode,
+      weatherMode: windowWorld.weatherMode,
       biomeMode: windowWorld.biomeMode,
       seatedLabel: player.seated?.label ?? null,
       speedKmh: windowWorld.speedKmh,
@@ -679,6 +863,8 @@ export async function bootApp(): Promise<void> {
       periodLabel: dayNight.periodLabel,
       biomeLabel: windowWorld.biomeLabel,
       stationLabel: stationStatus,
+      routeProgress: windowWorld.routeProgress,
+      routeLegIndex: windowWorld.routeLegIndex,
     })
 
     return (
@@ -687,6 +873,8 @@ export async function bootApp(): Promise<void> {
       doorAnim ||
       seatsAnim ||
       interiorAnim ||
+      bizAnim ||
+      cafeAnim ||
       dayNight.isAnimating ||
       windowWorld.journeyPhase !== 'cruising' ||
       windowWorld.passingTrainPulse > 0.01 ||
@@ -703,8 +891,8 @@ export async function bootApp(): Promise<void> {
   window.setTimeout(() => document.getElementById('boot')?.remove(), 600)
   hud.toast(
     touch
-      ? '欢迎登乘 G102 次 · 点击任意靠窗座椅即可入座赏景'
-      : '欢迎登乘 G102 次 · 点击画面锁定鼠标，点击任意座椅即可入座赏景',
+      ? '欢迎登乘 G102 次全列编组 · 可穿行司机室/商务座/二等座/餐车'
+      : '欢迎登乘 G102 次全列编组 · 点击画面漫游全列，或点击菜单快速跳转',
     3400,
   )
 }
@@ -717,5 +905,44 @@ function showGlError(err: unknown): void {
     glError.classList.add('show')
     const detail = glError.querySelector('.detail')
     if (detail) detail.textContent = String(err)
+    // 老旧内核 WebView / WebGL 不可用时绘制静态 Canvas2D 高铁车厢全景降级图
+    const fb = document.getElementById('gl-fallback-canvas') as HTMLCanvasElement | null
+    const ctx = fb?.getContext('2d')
+    if (fb && ctx) {
+      const w = fb.width
+      const h = fb.height
+      const sky = ctx.createLinearGradient(0, 0, 0, h * 0.65)
+      sky.addColorStop(0, '#2a4a7a')
+      sky.addColorStop(0.6, '#d88b5a')
+      sky.addColorStop(1, '#f5c278')
+      ctx.fillStyle = sky
+      ctx.fillRect(0, 0, w, h)
+      // 车厢透视顶棚与地板
+      ctx.fillStyle = '#e8e4dc'
+      ctx.beginPath()
+      ctx.moveTo(0, 0)
+      ctx.lineTo(w, 0)
+      ctx.lineTo(w * 0.72, h * 0.34)
+      ctx.lineTo(w * 0.28, h * 0.34)
+      ctx.closePath()
+      ctx.fill()
+      ctx.fillStyle = '#38404a'
+      ctx.beginPath()
+      ctx.moveTo(0, h)
+      ctx.lineTo(w, h)
+      ctx.lineTo(w * 0.72, h * 0.68)
+      ctx.lineTo(w * 0.28, h * 0.68)
+      ctx.closePath()
+      ctx.fill()
+      // 顶部双灯带 + LED 信息屏
+      ctx.fillStyle = '#fff5dc'
+      ctx.fillRect(w * 0.34, h * 0.14, w * 0.32, 6)
+      ctx.fillStyle = '#0c1524'
+      ctx.fillRect(w * 0.35, h * 0.36, w * 0.3, 24)
+      ctx.fillStyle = '#ffb538'
+      ctx.font = 'bold 12px system-ui, sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillText('G102 次  350 km/h  静态降级视图', w * 0.5, h * 0.36 + 16)
+    }
   }
 }

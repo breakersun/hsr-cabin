@@ -20,7 +20,14 @@ import {
 } from 'three'
 import { makeAabb, type AABB } from '../physics/collision'
 import type { MaterialLibrary } from './materials'
-import { cylSpecToGeo, mergeBufferGeometries, mergedBoxMesh, boxSpecToGeo, type BoxSpec } from './geo'
+import {
+  boxSpecToGeo,
+  cylSpecToGeo,
+  mergeBufferGeometries,
+  mergedBoxMesh,
+  type BoxSpec,
+  type SharedStaticBuckets,
+} from './geo'
 
 export const CAR = {
   halfW: 1.65, // 内壁半宽（内宽 3.3m）
@@ -46,15 +53,61 @@ export interface ScreenStatus {
   clockText: string
   stationText: string
   biomeText: string
+  wcOccupied?: boolean
+}
+
+export interface CabinBuildOptions {
+  /** 共享静态几何桶（与 Interior 合并同材质静态网格，减少 6 Draw Calls） */
+  buckets?: SharedStaticBuckets
+  /** 前后端风挡是否连通至邻车（多车厢编组模式） */
+  openGangways?: boolean
 }
 
 export interface CabinParts {
   group: Group
   colliders: AABB[]
   stripsMat: MeshStandardMaterial
+  floorGuideMat: MeshStandardMaterial
+  floorGuideMesh: Mesh
   screenMat: MeshStandardMaterial
   glassMat: MeshStandardMaterial
+  rainGlassMesh: Mesh
+  rainGlassMat: MeshBasicMaterial
   updateScreen(status: ScreenStatus): void
+}
+
+function createRainGlassMaterial(): MeshBasicMaterial {
+  const c = document.createElement('canvas')
+  c.width = 256
+  c.height = 256
+  const ctx = c.getContext('2d')
+  if (!ctx) throw new Error('Canvas2D 不可用')
+  ctx.clearRect(0, 0, 256, 256)
+  // 高速风压下向车尾斜飞的细密雨丝划痕
+  for (let i = 0; i < 110; i++) {
+    const x = (i * 53.7) % 256
+    const y = (i * 37.3) % 256
+    const len = 14 + (i % 5) * 7
+    const alpha = 0.22 + (i % 4) * 0.1
+    ctx.strokeStyle = `rgba(215, 232, 248, ${alpha.toFixed(2)})`
+    ctx.lineWidth = i % 3 === 0 ? 1.8 : 1.1
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(x + len, y + len * 0.28)
+    ctx.stroke()
+  }
+  const tex = new CanvasTexture(c)
+  tex.wrapS = RepeatWrapping
+  tex.wrapT = RepeatWrapping
+  tex.repeat.set(3, 1.5)
+  tex.colorSpace = SRGBColorSpace
+  tex.magFilter = LinearFilter
+  return new MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  })
 }
 
 function createScreenController(scale: number): {
@@ -91,7 +144,8 @@ function createScreenController(scale: number): {
 
   const draw = (s: ScreenStatus): void => {
     const spd = Math.round(s.speedKmh)
-    const key = `${spd}|${s.clockText}|${s.stationText}|${s.biomeText}`
+    const wc = s.wcOccupied ? 1 : 0
+    const key = `${spd}|${s.clockText}|${s.stationText}|${s.biomeText}|${wc}`
     if (key === lastKey) return
     lastKey = key
 
@@ -113,8 +167,8 @@ function createScreenController(scale: number): {
     ctx.fillText(mainMsg, 16, h * 0.39)
 
     ctx.font = `${Math.round(h * 0.24)}px system-ui, "PingFang SC", sans-serif`
-    ctx.fillStyle = '#57f287'
-    ctx.fillText('● 卫生间：无人', 18, h * 0.79)
+    ctx.fillStyle = s.wcOccupied ? '#ff5c4d' : '#57f287'
+    ctx.fillText(s.wcOccupied ? '● 卫生间：有人' : '● 卫生间：无人', 18, h * 0.79)
     ctx.fillStyle = '#8ec5ff'
     ctx.fillText('车内 24.5℃  ·  禁止吸烟  ·  祝您旅途愉快', w * 0.24, h * 0.79)
 
@@ -126,6 +180,7 @@ function createScreenController(scale: number): {
     clockText: '09:30',
     stationText: '下一站：江南新城',
     biomeText: '江南水乡',
+    wcOccupied: false,
   })
 
   return { mat, update: draw }
@@ -158,7 +213,13 @@ function buildCarPlaqueMaterial(): MeshBasicMaterial {
   return new MeshBasicMaterial({ map: tex })
 }
 
-export function buildCabin(mats: MaterialLibrary, textureScale: number): CabinParts {
+export function buildCabin(
+  mats: MaterialLibrary,
+  textureScale: number,
+  opts?: CabinBuildOptions,
+): CabinParts {
+  const openGangways = opts?.openGangways ?? false
+  const buckets = opts?.buckets
   const group = new Group()
   const colliders: AABB[] = []
   const H = CAR.height
@@ -173,10 +234,14 @@ export function buildCabin(mats: MaterialLibrary, textureScale: number): CabinPa
     { w: 0.98, h: 0.1, d: L * 2, x: 0.13, y: -0.05, z: 0, tint: [1.02, 1.02, 1.04] },
     // 右双连座及设施下方暗部带
     { w: 1.03, h: 0.1, d: L * 2, x: 1.135, y: -0.05, z: 0, tint: [0.7, 0.72, 0.76] },
-    // 前后邻车风挡外走廊延伸地面（消除端窗外悬空感）
-    { w: 2.2, h: 0.1, d: 3.6, x: 0, y: -0.05, z: 13.4, tint: [0.55, 0.56, 0.6] },
-    { w: 2.2, h: 0.1, d: 3.6, x: 0, y: -0.05, z: -13.4, tint: [0.55, 0.56, 0.6] },
   ]
+  if (!openGangways) {
+    // 单节模式：前后邻车风挡外走廊延伸地面（消除端窗外悬空感）
+    floorSpecs.push(
+      { w: 2.2, h: 0.1, d: 3.6, x: 0, y: -0.05, z: 13.4, tint: [0.55, 0.56, 0.6] },
+      { w: 2.2, h: 0.1, d: 3.6, x: 0, y: -0.05, z: -13.4, tint: [0.55, 0.56, 0.6] },
+    )
+  }
   const floor = mergedBoxMesh(floorSpecs, mats.floor)
   floor.receiveShadow = true
   group.add(floor)
@@ -391,52 +456,68 @@ export function buildCabin(mats: MaterialLibrary, textureScale: number): CabinPa
 
     // 外侧金红飘带：严格置于窗台下沿（y < 0.76）与窗楣上沿（y > 1.78），绝不遮挡车窗观景视野！
     liverySpecs.push(
-      { w: 0.02, h: 0.24, d: L * 2 + 7.0, x: side * (W + 0.11), y: 0.63, z: 0 },
-      { w: 0.02, h: 0.16, d: L * 2 + 7.0, x: side * (W + 0.11), y: 1.87, z: 0 },
+      { w: 0.02, h: 0.24, d: L * 2 + (openGangways ? 0.6 : 7.0), x: side * (W + 0.11), y: 0.63, z: 0 },
+      { w: 0.02, h: 0.16, d: L * 2 + (openGangways ? 0.6 : 7.0), x: side * (W + 0.11), y: 1.87, z: 0 },
     )
     colliders.push(makeAabb(side * (W + wallT / 2), H / 2, 0, wallT / 2, H / 2, L))
   }
 
-  // ---- 3. 前后端墙 + 橡胶褶皱风挡 + 邻车走廊景深（零额外 Draw Call！）----
+  // ---- 3. 前后端墙 + 橡胶褶皱风挡（支持多车厢连通通行）----
   const exitSignGeoList = []
   for (const end of [-1, 1] as const) {
     const z = end * CAR.endZ
-    const sideW = W - 0.48
-    // 端墙留出中央 0.96m 风挡连通门窗洞
+    const gangHalfW = openGangways ? 0.56 : 0.48
+    const sideW = W - gangHalfW
+    const lx = -(gangHalfW + sideW / 2)
+    const rx = gangHalfW + sideW / 2
+    // 端墙留出中央风挡连通门洞
     upperSpecs.push(
-      { w: sideW, h: H, d: 0.12, x: -(0.48 + sideW / 2), y: H / 2, z, aoBottom: 0.72, aoTop: 0.88 },
-      { w: sideW, h: H, d: 0.12, x: 0.48 + sideW / 2, y: H / 2, z, aoBottom: 0.72, aoTop: 0.88 },
-      { w: 0.96, h: H - 2.02, d: 0.12, x: 0, y: (2.02 + H) / 2, z },
+      { w: sideW, h: H, d: 0.12, x: lx, y: H / 2, z, aoBottom: 0.72, aoTop: 0.88 },
+      { w: sideW, h: H, d: 0.12, x: rx, y: H / 2, z, aoBottom: 0.72, aoTop: 0.88 },
+      { w: gangHalfW * 2, h: H - 2.02, d: 0.12, x: 0, y: (2.02 + H) / 2, z },
     )
-    colliders.push(makeAabb(0, H / 2, z, W, H / 2, 0.1))
+    if (openGangways) {
+      // 开放风挡通道：仅碰撞两侧端墙，中央 1.12m 畅通走入商务座车/餐车
+      colliders.push(
+        makeAabb(lx, H / 2, z, sideW / 2, H / 2, 0.12),
+        makeAabb(rx, H / 2, z, sideW / 2, H / 2, 0.12),
+      )
+    } else {
+      colliders.push(makeAabb(0, H / 2, z, W, H / 2, 0.1))
+    }
 
-    // 端门不锈钢框 + 透明端门玻璃
+    // 端门不锈钢框
     trimSpecs.push(
-      { w: 0.06, h: 2.02, d: 0.14, x: -0.48, y: 1.01, z },
-      { w: 0.06, h: 2.02, d: 0.14, x: 0.48, y: 1.01, z },
-      { w: 1.02, h: 0.06, d: 0.14, x: 0, y: 2.04, z },
+      { w: 0.06, h: 2.02, d: 0.14, x: -gangHalfW, y: 1.01, z },
+      { w: 0.06, h: 2.02, d: 0.14, x: gangHalfW, y: 1.01, z },
+      { w: gangHalfW * 2 + 0.06, h: 0.06, d: 0.14, x: 0, y: 2.04, z },
     )
-    glassSpecs.push({ w: 0.88, h: 1.38, d: 0.02, x: 0, y: 1.26, z: z + end * 0.02 })
-    lowerSpecs.push({ w: 0.88, h: 0.56, d: 0.04, x: 0, y: 0.28, z: z + end * 0.02, aoBottom: 0.7 })
+    if (!openGangways) {
+      glassSpecs.push({ w: 0.88, h: 1.38, d: 0.02, x: 0, y: 1.26, z: z + end * 0.02 })
+      lowerSpecs.push({ w: 0.88, h: 0.56, d: 0.04, x: 0, y: 0.28, z: z + end * 0.02, aoBottom: 0.7 })
+    }
 
-    // 5 道风挡橡胶波纹褶皱环（透过端门玻璃极具真实铁路连接处质感）
-    for (let k = 0; k < 5; k++) {
-      const bz = z + end * (0.22 + k * 0.22)
+    // 风挡橡胶波纹褶皱环
+    const ringCount = openGangways ? 2 : 5
+    for (let k = 0; k < ringCount; k++) {
+      const bz = z + end * (0.14 + k * 0.18)
       darkSpecs.push(
-        { w: 0.14, h: 2.15, d: 0.12, x: -0.68, y: 1.07, z: bz, r: 0.03 },
-        { w: 0.14, h: 2.15, d: 0.12, x: 0.68, y: 1.07, z: bz, r: 0.03 },
-        { w: 1.5, h: 0.12, d: 0.12, x: 0, y: 2.16, z: bz, r: 0.03 },
+        { w: 0.12, h: 2.15, d: 0.1, x: -0.68, y: 1.07, z: bz, r: 0.025 },
+        { w: 0.12, h: 2.15, d: 0.1, x: 0.68, y: 1.07, z: bz, r: 0.025 },
+        { w: 1.5, h: 0.12, d: 0.1, x: 0, y: 2.16, z: bz, r: 0.025 },
       )
     }
 
-    // 邻车车厢走廊可见内壁 stub（z = ±12.6..±15.0）
-    const nz = z + end * 2.4
-    upperSpecs.push(
-      { w: 0.1, h: H, d: 2.6, x: -1.15, y: H / 2, z: nz, tint: [0.78, 0.78, 0.8] },
-      { w: 0.1, h: H, d: 2.6, x: 1.15, y: H / 2, z: nz, tint: [0.78, 0.78, 0.8] },
-      { w: 2.3, h: H, d: 0.1, x: 0, y: H / 2, z: z + end * 3.7, tint: [0.68, 0.68, 0.72] },
-    )
-    ceilingSpecs.push({ w: 2.4, h: 0.1, d: 2.6, x: 0, y: H + 0.04, z: nz })
+    if (!openGangways) {
+      // 单节模式：邻车车厢走廊可见内壁 stub（z = ±12.6..±15.0）
+      const nz = z + end * 2.4
+      upperSpecs.push(
+        { w: 0.1, h: H, d: 2.6, x: -1.15, y: H / 2, z: nz, tint: [0.78, 0.78, 0.8] },
+        { w: 0.1, h: H, d: 2.6, x: 1.15, y: H / 2, z: nz, tint: [0.78, 0.78, 0.8] },
+        { w: 2.3, h: H, d: 0.1, x: 0, y: H / 2, z: z + end * 3.7, tint: [0.68, 0.68, 0.72] },
+      )
+      ceilingSpecs.push({ w: 2.4, h: 0.1, d: 2.6, x: 0, y: H + 0.04, z: nz })
+    }
 
     // 绿色安全出口发光牌
     exitSignGeoList.push(boxSpecToGeo({ w: 0.34, h: 0.09, d: 0.03, x: 0, y: 2.14, z: z - end * 0.07, r: 0.01 }))
@@ -511,10 +592,47 @@ export function buildCabin(mats: MaterialLibrary, textureScale: number): CabinPa
   const stripDimSpecs: BoxSpec[] = [
     { w: 1.15, h: 0.028, d: 0.18, x: 0, y: H - 0.018, z: 10.3, r: 0.01 },
     { w: 1.15, h: 0.028, d: 0.18, x: 0, y: H - 0.018, z: -10.3, r: 0.01 },
-    // 邻车走廊弱顶灯（端窗远景亮点）
-    { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: 13.4 },
-    { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: -13.4 },
   ]
+  if (!openGangways) {
+    stripDimSpecs.push(
+      { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: 13.4 },
+      { w: 0.7, h: 0.025, d: 1.8, x: 0, y: H - 0.02, z: -13.4 },
+    )
+  }
+
+  // ---- 5b. 夜间过道地脚暖黄氛围引导灯带（Phase A4：夜晚/隧道自动点亮）----
+  const floorGuideMat = new MeshStandardMaterial({
+    color: 0x3a2f1c,
+    emissive: 0xffb84d,
+    emissiveIntensity: 0.08,
+    roughness: 0.4,
+  })
+  const floorGuideSpecs: BoxSpec[] = [
+    { w: 0.016, h: 0.014, d: 11.4, x: -0.345, y: 0.012, z: 2.85 },
+    { w: 0.016, h: 0.014, d: 11.4, x: 0.625, y: 0.012, z: 2.85 },
+  ]
+  const floorGuide = mergedBoxMesh(floorGuideSpecs, floorGuideMat)
+  group.add(floorGuide)
+
+  // ---- 5c. 车窗斜向雨丝覆层（晴天/多云 visible=false = 0 Draw Call，小雨模式激活）----
+  const rainGlassMat = createRainGlassMaterial()
+  const rainSpecs: BoxSpec[] = []
+  for (const side of [-1, 1] as const) {
+    for (const bay of WINDOW_BAYS) {
+      rainSpecs.push({
+        w: 0.008,
+        h: winH - 0.08,
+        d: bay.halfW * 2 - 0.06,
+        x: side * (W + 0.032),
+        y: winYMid,
+        z: bay.z,
+      })
+    }
+  }
+  const rainGlassMesh = mergedBoxMesh(rainSpecs, rainGlassMat)
+  rainGlassMesh.renderOrder = 3
+  rainGlassMesh.visible = false
+  group.add(rainGlassMesh)
 
   // ---- 6. 双端 LED 点阵电子信息屏（带黑色金属外框罩）----
   const screenCtrl = createScreenController(textureScale)
@@ -535,33 +653,57 @@ export function buildCabin(mats: MaterialLibrary, textureScale: number): CabinPa
     )
   }
 
-  // ---- 7. 按材质分组一次性合批（严控 Draw Calls）----
-  const lower = mergedBoxMesh(lowerSpecs, mats.wallLower)
-  const upper = mergedBoxMesh(upperSpecs, mats.wallUpper)
-  const pillars = mergedBoxMesh(pillarSpecs, mats.pillar)
-  const darkGeos = [...darkSpecs.map(boxSpecToGeo), ...ceilingFixtureGeos]
-  const dark = new Mesh(mergeBufferGeometries(darkGeos), mats.darkPanel)
-  const trims = mergedBoxMesh(trimSpecs, mats.metal)
-  const woods = mergedBoxMesh(woodSpecs, mats.wood)
-  const reds = mergedBoxMesh(redSpecs, mats.safetyRed)
-  const glass = mergedBoxMesh(glassSpecs, mats.glass)
-  glass.renderOrder = 2
-  const ceiling = mergedBoxMesh(ceilingSpecs, mats.ceiling)
+  // ---- 7. 按材质分组一次性合批（传入共享桶时把墙板/立柱/顶棚同纹理批次一并合批，直降 9 Draw Calls）----
   const livery = mergedBoxMesh(liverySpecs, mats.livery)
   const stripsMat = mats.stripOn
   const stripOn = mergedBoxMesh(stripOnSpecs, stripsMat)
   const stripDim = mergedBoxMesh(stripDimSpecs, mats.stripDim)
   const screens = mergedBoxMesh(screenSpecs, screenCtrl.mat)
 
-  for (const m of [lower, upper, pillars, dark, ceiling, trims, woods]) m.receiveShadow = true
-  group.add(lower, upper, pillars, dark, trims, woods, reds, glass, ceiling, livery, stripOn, stripDim, screens)
+  group.add(livery, stripOn, stripDim, screens)
+
+  const darkGeos = [...darkSpecs.map(boxSpecToGeo), ...ceilingFixtureGeos]
+  if (buckets) {
+    for (const s of lowerSpecs) {
+      buckets.wallUpper.push(boxSpecToGeo({ ...s, tint: s.tint ?? [0.92, 0.91, 0.9] }))
+    }
+    for (const s of pillarSpecs) {
+      buckets.wallUpper.push(boxSpecToGeo({ ...s, tint: s.tint ?? [0.97, 0.96, 0.95] }))
+    }
+    for (const s of ceilingSpecs) {
+      buckets.wallUpper.push(boxSpecToGeo({ ...s, tint: s.tint ?? [1.03, 1.03, 1.02] }))
+    }
+    for (const s of upperSpecs) buckets.wallUpper.push(boxSpecToGeo(s))
+    for (const g of darkGeos) buckets.darkPanel.push(g)
+    for (const s of trimSpecs) buckets.metal.push(boxSpecToGeo(s))
+    for (const s of woodSpecs) buckets.wood.push(boxSpecToGeo(s))
+    for (const s of redSpecs) buckets.safetyRed.push(boxSpecToGeo(s))
+    for (const s of glassSpecs) buckets.glass.push(boxSpecToGeo(s))
+  } else {
+    const lower = mergedBoxMesh(lowerSpecs, mats.wallLower)
+    const pillars = mergedBoxMesh(pillarSpecs, mats.pillar)
+    const ceiling = mergedBoxMesh(ceilingSpecs, mats.ceiling)
+    const upper = mergedBoxMesh(upperSpecs, mats.wallUpper)
+    const dark = new Mesh(mergeBufferGeometries(darkGeos), mats.darkPanel)
+    const trims = mergedBoxMesh(trimSpecs, mats.metal)
+    const woods = mergedBoxMesh(woodSpecs, mats.wood)
+    const reds = mergedBoxMesh(redSpecs, mats.safetyRed)
+    const glass = mergedBoxMesh(glassSpecs, mats.glass)
+    glass.renderOrder = 2
+    for (const m of [lower, pillars, ceiling, upper, dark, trims, woods]) m.receiveShadow = true
+    group.add(lower, pillars, ceiling, upper, dark, trims, woods, reds, glass)
+  }
 
   return {
     group,
     colliders,
     stripsMat,
+    floorGuideMat,
+    floorGuideMesh: floorGuide,
     screenMat: screenCtrl.mat,
     glassMat: mats.glass,
+    rainGlassMesh,
+    rainGlassMat,
     updateScreen: screenCtrl.update,
   }
 }

@@ -211,3 +211,151 @@ export class CurtainMachine {
     }
   }
 }
+
+/** ---------- 商务座三档电动座椅（坐姿 0 → 半躺 0.5 → 全平 1.0）---------- */
+export type BusinessSeatStage = 0 | 1 | 2
+
+export class BusinessSeatMachine {
+  stage: BusinessSeatStage = 0
+  /** 0 = 坐姿，0.5 = 半躺，1 = 180° 全平 */
+  progress = 0
+  private target = 0
+
+  constructor(public moveTime = 1.1) {}
+
+  /** 点击循环切换：坐姿 → 半躺 → 全平 → 坐姿 */
+  cycle(): BusinessSeatStage {
+    this.stage = ((this.stage + 1) % 3) as BusinessSeatStage
+    this.target = this.stage * 0.5
+    return this.stage
+  }
+
+  get stageLabel(): string {
+    return this.stage === 0 ? '坐姿' : this.stage === 1 ? '半躺' : '全平卧姿'
+  }
+
+  get isMoving(): boolean {
+    return Math.abs(this.target - this.progress) > 1e-4
+  }
+
+  update(dt: number): boolean {
+    if (!this.isMoving) return false
+    const step = dt / this.moveTime
+    if (this.progress < this.target) this.progress = Math.min(this.target, this.progress + step)
+    else this.progress = Math.max(this.target, this.progress - step)
+    return true
+  }
+}
+
+/** ---------- 行李架放/取行李箱状态机 ---------- */
+export type LuggageSlotState = 'empty' | 'stowing' | 'stowed' | 'retrieving'
+
+export class LuggageSlotMachine {
+  state: LuggageSlotState = 'empty'
+  /** 0 = 未放（或手中），1 = 稳妥安放于行李架 */
+  progress = 0
+
+  constructor(public moveTime = 0.75) {}
+
+  toggle(): boolean {
+    if (this.state === 'empty') {
+      this.state = 'stowing'
+      return true
+    }
+    if (this.state === 'stowed') {
+      this.state = 'retrieving'
+      return true
+    }
+    return false
+  }
+
+  update(dt: number): boolean {
+    if (this.state === 'stowing') {
+      this.progress = Math.min(1, this.progress + dt / this.moveTime)
+      if (this.progress >= 1) this.state = 'stowed'
+      return true
+    }
+    if (this.state === 'retrieving') {
+      this.progress = Math.max(0, this.progress - dt / this.moveTime)
+      if (this.progress <= 0) this.state = 'empty'
+      return true
+    }
+    return false
+  }
+}
+
+/** ---------- 二等座整排 180° 旋转状态机 ---------- */
+export class SeatRowRotationMachine {
+  /** false = 朝前（0°），true = 朝后（180°，四人面对面模式） */
+  reversed = false
+  /** 0..1 对应 0°..180° */
+  progress = 0
+
+  constructor(public moveTime = 0.85) {}
+
+  toggle(): boolean {
+    this.reversed = !this.reversed
+    return this.reversed
+  }
+
+  get isMoving(): boolean {
+    const target = this.reversed ? 1 : 0
+    return Math.abs(target - this.progress) > 1e-4
+  }
+
+  update(dt: number): boolean {
+    if (!this.isMoving) return false
+    const target = this.reversed ? 1 : 0
+    const step = dt / this.moveTime
+    if (this.progress < target) this.progress = Math.min(target, this.progress + step)
+    else this.progress = Math.max(target, this.progress - step)
+    return true
+  }
+
+  /** 当前旋转弧度（带 smoothstep 缓动） */
+  get angleRad(): number {
+    const t = this.progress
+    const s = t * t * (3 - 2 * t)
+    return s * Math.PI
+  }
+}
+
+/** ---------- 可进入卫生间门与反锁占用状态机 ---------- */
+export class WcDoorMachine {
+  open = false
+  locked = false
+  /** 0 关 → 1 开 */
+  openness = 0
+
+  constructor(public moveTime = 0.55) {}
+
+  toggleDoor(): boolean {
+    if (this.locked && !this.open) this.locked = false
+    this.open = !this.open
+    return this.open
+  }
+
+  toggleLock(): boolean {
+    if (this.open) this.open = false
+    this.locked = !this.locked
+    return this.locked
+  }
+
+  get isPassable(): boolean {
+    return this.openness > 0.72
+  }
+
+  get isInteriorVisible(): boolean {
+    return this.openness > 0.02 || this.locked
+  }
+
+  update(dt: number): boolean {
+    const target = this.open ? 1 : 0
+    if (Math.abs(target - this.openness) <= 1e-4) return false
+    const step = dt / this.moveTime
+    if (this.openness < target) this.openness = Math.min(target, this.openness + step)
+    else this.openness = Math.max(target, this.openness - step)
+    return true
+  }
+}
+

@@ -436,3 +436,25 @@ export function mergeBufferGeometries(geometries: readonly BufferGeometry[]): Bu
 export function mergedBoxMesh(specs: readonly BoxSpec[], material: Material): Mesh {
   return new Mesh(mergedBoxes(specs), material)
 }
+
+/** 跨模块共享的同材质静态几何桶（合并 cabin + interior 重复材质批次，直降 6+ Draw Calls）。 */
+export interface SharedStaticBuckets {
+  wallUpper: BufferGeometry[]
+  darkPanel: BufferGeometry[]
+  metal: BufferGeometry[]
+  wood: BufferGeometry[]
+  safetyRed: BufferGeometry[]
+  glass: BufferGeometry[]
+}
+
+export function createStaticBuckets(): SharedStaticBuckets {
+  return {
+    wallUpper: [],
+    darkPanel: [],
+    metal: [],
+    wood: [],
+    safetyRed: [],
+    glass: [],
+  }
+}
+
