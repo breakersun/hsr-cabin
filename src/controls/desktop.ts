@@ -1,8 +1,8 @@
 /**
  * 桌面控制（PRD §4.2 + 沙盒 iframe 优雅降级）：
- * - 标准独立标签页：WASD + Pointer Lock 鼠标视角 + Shift 跑 + 点击/E 交互 + F 自由飞 + N 昼夜 + Esc 菜单
+ * - 标准独立标签页：WASD/方向键 + Pointer Lock 鼠标视角 + Shift 跑 + 点击/E 交互 + F 自由飞 + N 昼夜 + Esc 菜单
  * - 沙盒预览 iframe（无 allow-pointer-lock 权限）：捕获 SecurityError / Promise rejection 绝不弹红框报错，
- *   自动无缝切换为「按住鼠标拖拽转视角 + 鼠标光标悬停高亮 + 直接点击物件交互 + WASD 移动」
+ *   自动无缝切换为「按住鼠标拖拽转视角 + 鼠标光标悬停高亮 + 直接点击物件交互 + WASD/方向键 移动」
  */
 
 export interface DesktopCallbacks {
@@ -104,6 +104,41 @@ const DRAG_THRESHOLD_PX = 5
 /** 触摸后移动端浏览器合成 mousedown/mouseup/click 的抑制窗口（ms） */
 const TOUCH_MOUSE_GUARD_MS = 1200
 
+const ARROW_KEYS: Record<string, string> = {
+  arrowup: 'arrowup',
+  arrowdown: 'arrowdown',
+  arrowleft: 'arrowleft',
+  arrowright: 'arrowright',
+  up: 'arrowup',
+  down: 'arrowdown',
+  left: 'arrowleft',
+  right: 'arrowright',
+}
+
+const PREVENT_DEFAULT_KEYS = new Set([
+  'w',
+  'a',
+  's',
+  'd',
+  'arrowup',
+  'arrowdown',
+  'arrowleft',
+  'arrowright',
+  'shift',
+  ' ',
+  'e',
+  'f',
+  'n',
+])
+
+function normalizeKey(e: KeyboardEvent): string {
+  const code = typeof e.code === 'string' ? e.code.toLowerCase() : ''
+  if (code in ARROW_KEYS) return ARROW_KEYS[code]!
+  const key = typeof e.key === 'string' ? e.key.toLowerCase() : ''
+  if (key in ARROW_KEYS) return ARROW_KEYS[key]!
+  return key
+}
+
 export interface DesktopControlsOptions {
   /** 触屏主设备设为 false，彻底不挂载鼠标/click/PointerLock 监听，仅保留外接键盘支持 */
   enableMouse?: boolean
@@ -141,9 +176,11 @@ export class DesktopControls {
     this.mouseEnabled = opts?.enableMouse ?? true
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('blur', this.onWindowBlur)
     window.addEventListener('touchstart', this.onRawTouch)
     window.addEventListener('pointerdown', this.onPointerTouch)
     window.addEventListener('pointerup', this.onPointerTouch)
+    document.addEventListener('visibilitychange', this.onVisibilityChange)
     if (this.mouseEnabled) {
       window.addEventListener('mouseup', this.onMouseUp)
       canvas.addEventListener('mousedown', this.onMouseDown)
@@ -201,6 +238,16 @@ export class DesktopControls {
     }
   }
 
+  private onWindowBlur = (): void => {
+    this.keys.clear()
+  }
+
+  private onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.keys.clear()
+    }
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
     if ((e.isComposing || e.keyCode === 229) && !this.imeReported) {
       this.imeReported = true
@@ -208,8 +255,8 @@ export class DesktopControls {
     }
     this.active = true
     this.cb.onActivity()
-    const k = e.key.toLowerCase()
-    this.keys.add(k)
+    const k = normalizeKey(e)
+    if (k) this.keys.add(k)
     if (k === 'f') this.cb.onToggleFly()
     else if (k === 'n') this.cb.onToggleDayNight()
     else if (k === 'e') this.cb.onInteract()
@@ -217,11 +264,12 @@ export class DesktopControls {
       this.lastEscapeAt = performance.now()
       this.cb.onMenu()
     } else if (k === 'm') this.cb.onMenu()
-    if (['w', 'a', 's', 'd', 'shift', ' ', 'e', 'f', 'n'].includes(k)) e.preventDefault()
+    if (PREVENT_DEFAULT_KEYS.has(k)) e.preventDefault()
   }
 
   private onKeyUp = (e: KeyboardEvent): void => {
-    this.keys.delete(e.key.toLowerCase())
+    const k = normalizeKey(e)
+    if (k) this.keys.delete(k)
   }
 
   private onMouseDown = (e: MouseEvent): void => {
@@ -342,9 +390,11 @@ export class DesktopControls {
   dispose(): void {
     window.removeEventListener?.('keydown', this.onKeyDown)
     window.removeEventListener?.('keyup', this.onKeyUp)
+    window.removeEventListener?.('blur', this.onWindowBlur)
     window.removeEventListener?.('touchstart', this.onRawTouch)
     window.removeEventListener?.('pointerdown', this.onPointerTouch)
     window.removeEventListener?.('pointerup', this.onPointerTouch)
+    document.removeEventListener?.('visibilitychange', this.onVisibilityChange)
     if (this.mouseEnabled) {
       window.removeEventListener?.('mouseup', this.onMouseUp)
       this.canvas.removeEventListener?.('mousedown', this.onMouseDown)

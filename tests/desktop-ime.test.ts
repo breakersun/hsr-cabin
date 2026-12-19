@@ -70,14 +70,62 @@ describe('IME 组合键取证钩子（真机反馈 #5）', () => {
 describe('单击即产生移动输入（真机反馈 #5 契约：首次 keydown 必须立即驱动 input()）', () => {
   type Case = [key: string, field: 'forward' | 'strafe', sign: number]
   const cases: Case[] = [
-    ['w', 'forward', 1], ['s', 'forward', -1], ['a', 'strafe', -1], ['d', 'strafe', 1],
+    ['w', 'forward', 1],
+    ['s', 'forward', -1],
+    ['a', 'strafe', -1],
+    ['d', 'strafe', 1],
+    ['ArrowUp', 'forward', 1],
+    ['ArrowDown', 'forward', -1],
+    ['ArrowLeft', 'strafe', -1],
+    ['ArrowRight', 'strafe', 1],
   ]
-  it.each(cases)('单次 keydown %s → input().%s 立即非零（无首击吞没）', (k, field, sign) => {
+  it.each(cases)('单次 keydown %s → input().%s 立即非零且阻止默认滚动（无首击吞没）', (k, field, sign) => {
     const dc = makeControls()
-    press({ key: k }) // 仅一次 keydown——「单击即动」
+    let prevented = false
+    press({
+      key: k,
+      preventDefault() {
+        prevented = true
+      },
+    }) // 仅一次 keydown——「单击即动」
+    expect(prevented).toBe(true)
     expect(dc.input()[field]).toBe(sign)
     release({ key: k })
     expect(dc.input()[field]).toBe(0)
+  })
+
+  it('方向键兼容 e.code 与旧版 Up/Down/Left/Right 键值，且与 WASD 同按不叠加超速', () => {
+    const dc = makeControls()
+    press({ key: '', code: 'ArrowUp' })
+    expect(dc.input().forward).toBe(1)
+    press({ key: 'w' })
+    expect(dc.input().forward).toBe(1)
+    release({ key: '', code: 'ArrowUp' })
+    expect(dc.input().forward).toBe(1)
+    release({ key: 'w' })
+    expect(dc.input().forward).toBe(0)
+
+    press({ key: 'Right' })
+    expect(dc.input().strafe).toBe(1)
+    release({ key: 'Right' })
+    expect(dc.input().strafe).toBe(0)
+  })
+
+  it('窗口失焦（blur）自动清空按键状态防止方向键/WASD 卡键', () => {
+    const blurHandlers: (() => void)[] = []
+    const g = globalThis as unknown as Record<string, unknown>
+    const prevWin = g.window as { addEventListener(type: string, cb: (e: unknown) => void): void }
+    g.window = {
+      addEventListener(type: string, cb: (e: unknown) => void) {
+        if (type === 'blur') blurHandlers.push(cb as () => void)
+        else prevWin.addEventListener(type, cb)
+      },
+    }
+    const dc = makeControls()
+    press({ key: 'ArrowUp' })
+    expect(dc.input().forward).toBe(1)
+    for (const cb of blurHandlers) cb()
+    expect(dc.input().forward).toBe(0)
   })
 
   it('首次 keydown 即令控件 active（未激活状态不吞首击）', () => {

@@ -335,7 +335,7 @@ export class Hud {
   private setHintText(): void {
     const txt = this.isTouch
       ? '左下摇杆行走 · 滑屏转视角 · 点全列座椅/驾驶台风笛/茶炉/咖啡交互'
-      : 'WASD 穿行全列 · 点击/E 入座或交互 · H 鸣笛 · N 昼夜 · F 飞行'
+      : 'WASD / 方向键 穿行全列 · 点击/E 入座或交互 · H 鸣笛 · N 昼夜 · F 飞行'
     this.hintEl.prepend(document.createTextNode(txt + '  '))
   }
 
