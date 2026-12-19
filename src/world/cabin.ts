@@ -659,15 +659,15 @@ export function buildCabin(
   rainGlassMesh.visible = false
   group.add(rainGlassMesh)
 
-  // ---- 6. 双端 LED 点阵电子信息屏（带黑色金属外框罩）----
+  // ---- 6. 双端 LED 点阵电子信息屏（带黑色金属外框罩，置于门洞上沿之上且位于门套/滑轨罩前侧，避免任何遮挡与穿模）----
   const screenCtrl = createScreenController(textureScale)
   const screenSpecs: BoxSpec[] = [
-    { w: 1.46, h: 0.22, d: 0.025, x: 0, y: 2.13, z: -CAR.vestibuleZ + 0.095 },
-    { w: 1.46, h: 0.22, d: 0.025, x: 0, y: 2.13, z: CAR.vestibuleZ - 0.095, ry: Math.PI },
+    { w: 1.46, h: 0.2, d: 0.016, x: 0, y: 2.175, z: -CAR.vestibuleZ + 0.131 },
+    { w: 1.46, h: 0.2, d: 0.016, x: 0, y: 2.175, z: CAR.vestibuleZ - 0.131, ry: Math.PI },
   ]
   darkSpecs.push(
-    { w: 1.54, h: 0.28, d: 0.05, x: 0, y: 2.13, z: -CAR.vestibuleZ + 0.075, r: 0.015 },
-    { w: 1.54, h: 0.28, d: 0.05, x: 0, y: 2.13, z: CAR.vestibuleZ - 0.075, r: 0.015 },
+    { w: 1.54, h: 0.24, d: 0.06, x: 0, y: 2.175, z: -CAR.vestibuleZ + 0.1, r: 0.014 },
+    { w: 1.54, h: 0.24, d: 0.06, x: 0, y: 2.175, z: CAR.vestibuleZ - 0.1, r: 0.014 },
   )
 
   // 通过台壁挂乘务员折叠座

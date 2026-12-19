@@ -82,10 +82,10 @@ export class DoorSystem {
     this.lampMesh.instanceMatrix.setUsage(DynamicDrawUsage)
     for (const m of [this.panelMesh, trims, wins, this.lampMesh]) m.frustumCulled = false
 
-    // 滑轨罩（两门合并）+ 指示灯矩阵
+    // 滑轨罩（内嵌于门楣框内，避免凸出遮挡客室端门上方 LED 信息屏）+ 指示灯矩阵
     const railSpecs: BoxSpec[] = []
     ids.forEach((d, i) => {
-      railSpecs.push({ w: CAR.doorHalfW * 2 + 0.2, h: 0.1, d: 0.24, x: 0, y: CAR.doorH + 0.05, z: d.z })
+      railSpecs.push({ w: CAR.doorHalfW * 2 + 0.12, h: 0.06, d: 0.16, x: 0, y: CAR.doorH + 0.03, z: d.z })
       this.doors.push({ id: d.id, z: d.z, machine: new DoorMachine(), index: i })
       this.mTmp.compose(this.posTmp.set(0, CAR.doorH + 0.12, d.z), this.quatTmp.identity(), this.scaleOne)
       this.lampMesh.setMatrixAt(i, this.mTmp)
